@@ -4,6 +4,7 @@
  * they are process-local transport resources and have no Chat conversation
  * identity or persistence meaning.
  */
+import type { DshExecutionOptions } from "../protocol.js";
 import type { Logger } from "../services/log-buffer.js";
 export interface ContextRecord {
     /** Primary key: server-owned A2A conversation id. */
@@ -12,6 +13,7 @@ export interface ContextRecord {
     workspace?: string;
     /** Raw workspace hint as first provided; immutable after creation (conflict detection). */
     workspaceHint?: string;
+    execution?: DshExecutionOptions;
     /** The task currently using this context's transient runtime agent, if any. */
     activeTaskId: string | null;
     /** FIFO of submitted taskIds waiting for the active task to reach a terminal state. */
@@ -31,12 +33,12 @@ export declare class ContextRegistry {
     create(contextId: string, workspace?: {
         resolved: string | undefined;
         hint: string | undefined;
-    }): ContextRecord;
+    }, execution?: DshExecutionOptions): ContextRecord;
     /** Recreate the persisted A2A context after a node restart. */
     restore(contextId: string, workspace?: {
         resolved: string | undefined;
         hint: string | undefined;
-    }): ContextRecord;
+    }, execution?: DshExecutionOptions): ContextRecord;
     /** Remove an unstarted context after runtime-handle creation failed. */
     delete(contextId: string): void;
     enqueueTask(contextId: string, taskId: string): void;

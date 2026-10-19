@@ -1,13 +1,9 @@
 /**
- * Cluster panel: the "集群" sidebar footer action and its polling dialog.
+ * Cluster panel: the "集群" global sidebar entry and its full-page view.
  * Polls the host clusterService every second; shows connection status, active
  * tasks, and a level-filterable log view.
  */
 import { useEffect, useState } from "react";
-import type { InjectFace, PropsRuntime } from "@deepseek-ai/dsh-client-ui-slots";
-// Sidebar slot declarations (sidebar.footer.action) — a real type import forces
-// the ambient SlotMap augmentation into the program.
-import type { SidebarFooterActionOwnerProps } from "@deepseek-ai/dsh-client-ui-sidebar/client";
 import type { ActiveTaskView, ClusterStatusView, MetricsView, RecentTaskView } from "./protocol.js";
 import type { LogEntry } from "./services/log-buffer.js";
 
@@ -20,7 +16,6 @@ export interface ClusterPanelFace {
   connectToHub(): Promise<{ state: string }>;
 }
 
-export type ClusterPanelProps = PropsRuntime<"sidebar.footer.action"> & InjectFace<ClusterPanelFace>;
 
 const C = {
   bg: "var(--dsw-alias-bg-base, #16181d)",
@@ -45,46 +40,6 @@ function fmtElapsed(ms: number): string {
 
 function fmtClock(ts: number): string {
   return new Date(ts).toLocaleTimeString();
-}
-
-const triggerStyle: React.CSSProperties = {
-  display: "flex",
-  alignItems: "center",
-  gap: 8,
-  height: 32,
-  padding: "0 12px",
-  background: "transparent",
-  border: "none",
-  borderRadius: 8,
-  color: C.dim,
-  fontSize: 13,
-  cursor: "pointer",
-  width: "100%",
-};
-
-export function ClusterPanel({ wide, getStatus, getActiveTasks, getRecentTasks, getLogs, getMetrics, connectToHub }: ClusterPanelProps): React.JSX.Element | null {
-  const [open, setOpen] = useState(false);
-  return (
-    <>
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        style={triggerStyle}
-        title="集群"
-        aria-label="集群"
-        onMouseEnter={(e) => (e.currentTarget.style.background = "var(--dsw-alias-interactive-bg-hover, #23272f)")}
-        onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
-      >
-        <span style={{ fontSize: 14, lineHeight: 1 }}>◎</span>
-        {wide && <span>集群</span>}
-      </button>
-      {open && <ClusterDialog getStatus={getStatus} getActiveTasks={getActiveTasks} getRecentTasks={getRecentTasks} getLogs={getLogs} getMetrics={getMetrics} connectToHub={connectToHub} onClose={() => setOpen(false)} />}
-    </>
-  );
-}
-
-interface ClusterDialogProps extends ClusterPanelFace {
-  onClose(): void;
 }
 
 /** One recent-task row: summary line; click to expand the final response. */
@@ -116,7 +71,7 @@ function TaskHistoryRow({ task }: { task: RecentTaskView }): React.JSX.Element {
   );
 }
 
-function ClusterDialog({ getStatus, getActiveTasks, getRecentTasks, getLogs, getMetrics, connectToHub, onClose }: ClusterDialogProps): React.JSX.Element | null {
+export function ClusterPage({ getStatus, getActiveTasks, getRecentTasks, getLogs, getMetrics, connectToHub }: ClusterPanelFace): React.JSX.Element | null {
   const [status, setStatus] = useState<ClusterStatusView | null>(null);
   const [tasks, setTasks] = useState<ActiveTaskView[]>([]);
   const [recent, setRecent] = useState<RecentTaskView[]>([]);
@@ -169,11 +124,9 @@ function ClusterDialog({ getStatus, getActiveTasks, getRecentTasks, getLogs, get
   return (
     <div
       style={{
-        position: "fixed",
-        top: 0,
-        right: 0,
-        bottom: 0,
-        width: 380,
+        height: "100%",
+        width: "100%",
+        minWidth: 0,
         background: C.panel,
         borderLeft: `1px solid ${C.border}`,
         color: C.text,
@@ -186,9 +139,7 @@ function ClusterDialog({ getStatus, getActiveTasks, getRecentTasks, getLogs, get
     >
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "10px 14px", borderBottom: `1px solid ${C.border}` }}>
         <strong>集群</strong>
-        <button type="button" onClick={onClose} style={{ background: "transparent", border: "none", color: C.dim, cursor: "pointer", fontSize: 15 }} aria-label="关闭">
-          ✕
-        </button>
+
       </div>
 
       <div style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10, overflowY: "auto", flex: 1 }}>

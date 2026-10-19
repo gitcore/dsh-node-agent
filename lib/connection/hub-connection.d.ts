@@ -1,6 +1,7 @@
 import type { ClusterLinkPayloadEnvelope, ClusterNodeSnapshot, PluginConfig } from "../protocol.js";
 import { ReconnectPolicy } from "./reconnect-policy.js";
 import type { Logger } from "../services/log-buffer.js";
+import { type CapabilityDescriptor } from "../capabilities.js";
 export type ConnectionState = "disconnected" | "connecting" | "connected" | "reconnecting" | "misconfigured";
 export interface HubCallbacks {
     onStateChange(state: ConnectionState): void;
@@ -17,10 +18,14 @@ export declare class HubConnectionManager {
     private readonly config;
     private readonly callbacks;
     private readonly log;
+    private readonly readWebToken;
     private readonly policy;
+    private readonly buildCapabilities;
     private connection;
     private _state;
     private registered;
+    private generation;
+    private publisher;
     private connectedAt;
     private stopped;
     private heartbeatTimer;
@@ -28,7 +33,7 @@ export declare class HubConnectionManager {
     private retryAttempt;
     private snapshot;
     private readonly metrics;
-    constructor(config: PluginConfig, callbacks: HubCallbacks, log: Logger, policy?: ReconnectPolicy);
+    constructor(config: PluginConfig, callbacks: HubCallbacks, log: Logger, readWebToken: () => string, policy?: ReconnectPolicy, buildCapabilities?: () => Promise<CapabilityDescriptor[]>);
     get state(): ConnectionState;
     /** Connected AND registered: the only state in which hub calls succeed. */
     get isReady(): boolean;
@@ -43,7 +48,11 @@ export declare class HubConnectionManager {
     private runStart;
     private scheduleRetry;
     private register;
+    /** Event/manual-only directory refresh; never called by heartbeat. */
+    refreshCapabilities(requestId?: string): Promise<void>;
     private startHeartbeat;
+    private webAuthorizationReported;
+    private reportWebAuthorization;
     private heartbeat;
     /** Report one v2 payload; returns false when the hub is not ready (caller buffers). */
     reportPayload(payload: ClusterLinkPayloadEnvelope): Promise<boolean>;

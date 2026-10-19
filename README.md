@@ -1,6 +1,37 @@
 # dsh-node-agent
 
-dsh 集群节点插件：将 `dsh web` Host 接入 sunset `ClusterLinkHub`（SignalR），接收任务 → 在进程内创建 dsh agent 会话执行 → 事件/结果经 `reportTaskEvent` 回流。附带 web-ui 侧栏"集群"面板。
+## Blocking user questions (0.1.7-rc.1)
+
+The capability catalog explicitly advertises `agent.questions/v1`, with
+`resumeAfterRestart=false`. The production adapter installs an agent-scoped
+`user-questions/request` awaited listener and returns answers to the original tool
+Promise. It validates the exact live root/task and observes AbortSignal. A private
+handle is created once per Promise and is never exposed in A2A or ChatPush.
+Responses bypass the original task/context queue; unrelated contexts continue.
+The fixed SDK question tool has no automatic answer deadline; AbortSignal and
+plugin disposal remain authoritative. This plugin has no separate execution-time
+budget to reset. Native progress must confirm an
+answer before Running is reported. No followup or rerun substitutes for an answer.
+
+The private `<contextBindingsFile>.interactions.json` schema3 journal records outer
+dispatch signatures, task event sequence, ordered question snapshots and accepted
+responses. Each historical answer is deeply validated against its own retained
+question, including complete question coverage, option membership and selection
+limits; question/response identities are task scoped. All entries, histories and
+last events must validate before any interrupted work is recorded as failed.
+Earlier undeployed schema2 journals lack provable question history and are rejected
+without mutation; startup never fills or migrates missing history. Original dispatches and accepted answers never reexecute after restart.
+Unknown or damaged journals fail without overwriting source evidence. User-facing
+question payloads and all event ordering follow the Sunset delegation interaction
+contract under `docs/projects/delegation/delegation-user-questions.md`.
+
+## DSH 0.1.7-rc.1 execution preset requirement
+
+Each execution session resolves the host's configured default Agent preset, records its ID in session metadata, and awaits `agentPresets.mount()` in the factory setup before any prompt. The preset supplies tools and prompt sections; constructing an Agent with only a model does not install tools. Missing or broken preset/model services fail explicitly. Model selection is read when the execution session is created, after host settings have loaded.
+
+Regression tests cover preset setup ordering, failed/missing presets, and current model selection. A real `opencode-go/deepseek-flash` test through TaskIntake observed 27 tools, a bash tool/call and tool/result, and the expected final reply. Plain-text DSML is never interpreted as executable commands.
+
+dsh 集群节点插件：将 `dsh web` Host 接入 sunset `ClusterLinkHub`（SignalR），接收任务 → 创建或精确恢复 dsh agent 会话执行 → 事件/结果经 `reportPayload` 回流。附带 web-ui 侧栏"集群"面板。
 
 - 需求文档：`requirements-v3.md`
 - 协议契约：ClusterLinkHub（camelCase，方法名大小写敏感，见 requirements-v3 §3）
@@ -13,15 +44,25 @@ dsh 集群节点插件：将 `dsh web` Host 接入 sunset `ClusterLinkHub`（Sig
 | `SUNSET_HUB_URL` | `http://localhost:5080/cluster-link/hub` | ClusterLinkHub 地址 |
 | `SUNSET_NODE_TOKEN` | -（必填） | 节点 Key（Bearer token）；**禁止日志化** |
 | `SUNSET_NODE_ID` | -（必填） | 管理端预配置的正整数节点 ID（字符串） |
+| `SUNSET_CONTEXT_BINDINGS_FILE` | 配置文件同目录，或 `$DSH_HOME/dsh-node-agent-contexts.json` | 私有原生会话绑定文件，必须位于持久卷；显式路径优先 |
+| `SUNSET_PROFILE_SCOPE` | SDK `profileContext.dir` | 非 DSH launcher 环境须显式提供稳定 profile 标识；不使用 cwd |
 | `SUNSET_MAX_CONCURRENCY` | `4` | 最大并发任务数 |
 | `SUNSET_HEARTBEAT_INTERVAL_MS` | `30000` | 心跳间隔 |
 | `SUNSET_EVENT_BATCH_MS` | `100` | 事件聚合窗口（也是断线缓冲重试间隔） |
 | `SUNSET_EVENT_BUFFER_SIZE` | `1000` | 事件缓冲上限（断线时，超出丢最旧） |
 | `SUNSET_LOG_BUFFER_SIZE` | `500` | UI 日志缓冲条数 |
-| `SUNSET_WORKSPACE` | `process.cwd()` | agent 会话工作目录 |
-| `SUNSET_DSH_VERSION` | `0.1.0-rc.8` | 注册上报的 link.version |
+| `SUNSET_WORKSPACE` | `process.cwd()` | 必须唯一解析到允许的真实已注册工作区的明确默认 |
+| `SUNSET_DSH_VERSION` | 实际已安装公开SDK版本 | 注册上报的 link.version，仅显示 |
 
 ## 构建
+
+### DSH Web 按钮授权（0.1.3-alpha.2）
+
+插件依赖 Host 的 `connection` 服务。在注册和重连成功后，用 `connection.authenticatedUrl()` 读取当前进程的 token，并通过同一 SignalR Hub 的专用 `reportWebAuthorization(token)` 方法私下上报；不会使用会广播的 `reportPayload`。失败仅记录通用错误，显式刷新或已知配置事件后重新上报；心跳不探测能力/授权，不把 token 放入日志或 UI。
+
+Web App 需同时更新。系统管理员在节点详情的「DSH 授权」区块保存 HTTPS 根地址（本机浏览器也可填 `http://localhost:3080/`、127.0.0.1 或 [::1]），点击按钮访问网站 `/dsh/{nodeId}/authorize`，网站校验权限后返回 302。`SUNSET_HUB_URL` 远程地址必须为 HTTPS；本机开发允许 localhost / 127.0.0.1 / [::1] / host.docker.internal 使用 HTTP。Docker 宿主别名仅用于可信本机开发，不要将其重映射至远程机器；普通局域网 IP 不在例外内。不要把 Web token 当作 `SUNSET_NODE_TOKEN`，两者用途不同。
+
+### 编译
 
 ```bash
 npm install --legacy-peer-deps   # 仅 @microsoft/signalr 等自有依赖（peers 由 Host 提供）
@@ -47,7 +88,7 @@ npm run build                    # tsc 编译 Host + esbuild 构建 client bundl
 > 注意：`--no-open` 是未知选项，会破坏 `dsh web` 的参数解析（报 `unknown option '--patch'`），不要使用。容器无显示环境下浏览器打开失败是静默的，无影响。
 
 1. **获取插件**：`git clone https://github.com/gitcore/dsh-node-agent /opt/dsh-node-agent`
-2. **dsh 版本锁定**：`npm i -g @deepseek-ai/dsh@0.1.0-rc.7`（与开发验证版本一致；子包为 rc.8）
+2. **dsh 版本锁定**：`npm i -g @deepseek-ai/dsh@0.1.7-rc.1`（与公开 SDK 版本一致）
 3. **构建**：
    ```bash
    cd /opt/dsh-node-agent
@@ -67,43 +108,49 @@ npm run build                    # tsc 编译 Host + esbuild 构建 client bundl
 
 Docker 一键方案见仓库根 `Dockerfile`。
 
-## 指定工作区（A2A / taskDispatched）
+## 共享 A2A wire 与同步升级
+
+DSH（`dsh`）和 ChatGPT（`chatgpt`）共享官方 A2A JSON 与包装契约，但业务类型按节点命名：DSH 使用 `dsh.a2a.message/task/task-status-update/task-artifact-update`，ChatGPT 使用 `chatgpt.a2a.*`。此插件只实现 DSH 节点；服务器、DSH 插件和 ChatGPT 节点须同步升级。旧 bare `a2a.*` 和 `chatgpt.prompt.*` 不作为 alias 接收。SignalR 注册、心跳和 `payloadDispatched` / `reportPayload` 方法不变，DSH preset/provider/runtime 仍留在 DSH。现有服务器内部 `dsh-delegation-*` correlation 和委托数据库目录是持久关联，不是旧 wire 的兼容层。
+
+## 指定工作区（共享 A2A）
 
 任务可以指定会话归属的工作区（否则出现在侧栏"未分组"）。会话 cwd 用工作区路径并 attach 到工作区账目，侧栏即按工作区分组显示。
 
-- **A2A `a2aMessageReceived`**：信封 `message` 是官方 A2A v1 `Message`，用官方 SDK `@a2a-js/sdk` 解析；提示放在 `message.metadata.workspace`，prompt 取全部 text parts 拼接：
+- **`payloadDispatched` / `dsh.a2a.message`**：`payload.a2a` 是官方 A2A v1 `Message`，用官方 SDK `@a2a-js/sdk` 解析；工作区提示放在节点配置块的 `payload.dsh.workspace`，prompt 取全部 text parts 拼接：
   ```json
-  { "messageId": "delivery-01", "fromNodeId": "12", "correlationId": "task-01",
-    "message": { "role": "ROLE_USER", "parts": [{ "text": "..." }],
-                 "messageId": "msg-01", "contextId": "ctx-01",
-                 "metadata": { "workspace": "/path/to/dir" } } }
+  { "id": "delivery-01", "toNodeId": "1", "payloadType": "dsh.a2a.message",
+    "payload": { "dsh": { "workspace": "/path/to/dir" },
+      "a2a": { "role": "ROLE_USER", "parts": [{ "text": "..." }],
+               "messageId": "msg-01", "contextId": "ctx-01" } } }
   ```
-  taskId 优先取 `correlationId`，其次 `message.messageId`；`message.contextId` 会随本节点后续所有 `reportTaskEvent` 回传。
-- **taskDispatched**：`metadata.workspace` 字段（同上）；`dispatch.contextId` 同样回传。
+  外层 `id` 只用于回包 correlation，不能代替 A2A taskId/contextId。当前插件不再订阅旧 `a2aMessageReceived` / `taskDispatched`；回包使用 `reportPayload`。
 
-`workspace` 可以是：工作区 **id**、**标题**，或**目录路径**（已有工作区直接复用；未注册的绝对路径会先 `mkdir -p` 再自动注册为工作区，保证会话 cwd 可解析、attach 校验通过）。
+新配置只能选择已上报真实工作区 ID。已有持久绑定的旧 **id/标题/绝对路径** 保留原串，但只有真实、唯一且位于 allowed roots 的解析才可执行。missing、同名歧义、out-of-root 明确失败；不会创建陌生目录或静默切默认工作区。路径不进入公开 catalog。
 
 按 ClusterLink 契约（§8），可用 `SUNSET_WORKSPACE_ROOTS`（`:` 分隔）或配置文件 `workspaceRoots` 限制路径提示只允许落在指定根目录内；未配置时不限制。
 
 ## 会话上下文与续聊（A2A v1 §3.4 + server-owned context 策略）
 
-- **`contextId` 标识对话，`taskId` 只标识对话内的一个任务记录**；DSH 会话由 context registry 内部的 opaque `dshSessionId` 标识（由 DSH 协议创建/确认返回，绝不从 taskId/contextId 派生）。
-- **首条消息**（无 `contextId`/`taskId`）：节点生成两者并回传；同一对话的所有任务共享同一个 DSH 会话与历史。
-- **同一对话开新任务**：已知 `contextId`、无 `taskId` → 新建服务端生成的 taskId，复用该 context 的 DSH 会话。
+- **`contextId` 标识对话，`taskId` 只标识对话内的一个任务记录**；context registry 管理 A2A identity、队列及执行绑定。DSH runtime handle 是进程本地资源，不持久化或放入 A2A payload。
+- **首条消息**（无 `contextId`/`taskId`）：节点生成两者并回传；私有映射保存 contextId → 精确 DSH native sessionId、工作区、execution、实际 preset/model 与 hub/node/profile scope。正文仍由 SDK 原生 session persistence 保存。
+- **同一对话开新任务**：已知 `contextId`、无 `taskId` → 新建节点生成的 taskId，保留该 context 的工作区和 execution 绑定。
 - **继续既有任务**：带已知 `taskId`（`contextId` 可选）→ 继续该 task 所属 context 的 DSH 会话；终态任务的引用会开启同对话的新任务（旧任务记录不可变）。
-- **强制拒绝（零副作用）**：未知 `taskId`（task not found）、未知 `contextId`（server-owned policy，不生成替代值）、`taskId` 与 `contextId` 不匹配、同 context 换 workspace、私有 `sessionId` 与 context 会话不一致（DshSessionMismatch）。
-- **串行**：同一 context 的 prompt 执行严格串行（submitted FIFO → working → 终态）。ClusterLink payload 是一次性的 ChatPush 消息，后续消息不会携带旧 taskId，因此节点不支持在这个通道挂起 `input-required`；agent 请求额外输入时会返回终态 `failed` 并释放 context 队列。
-- 所有状态转换通过 `reportPayload(payloadType=dsh.a2a.task-status-update)` 携带官方 A2A `TaskStatusUpdateEvent`（官方 SDK 序列化），并回传 `taskId` + `contextId` + 已确认的 DSH `sessionId`。
-- Host 重启后可把已持久化的 `contextId` + `sessionId` 完整配对重新发给节点，节点只在两侧均无冲突时恢复映射；不会从 outer dispatch、A2A task 或 context 派生 DSH session ID。
+- **强制拒绝（零执行副作用）**：未知 `taskId`（task not found）、`taskId` 与 `contextId` 不匹配、同 context 换 workspace 或 execution。只有 contextId 而无 taskId 的可信后续请求可重建本地 context 记录，随后依据私有原生会话绑定恢复。
+- **串行与提问**：同一 context 的 prompt 执行严格串行（submitted FIFO → working → 终态）。支持 `agent.questions/v1` 的原生工具提问可挂起为 `input-required`，答案携带原 taskId/contextId 和 interactionId/responseId，绕过 prompt 队列返回原工具 Promise；其他 context 可继续执行。没有原生提问句柄的普通 payload `input-required` 仍返回终态 `failed` 并释放队列。插件重启后未完成任务明确失败，不重建工具 Promise。
+- 所有状态转换通过 `reportPayload(payloadType=dsh.a2a.task-status-update)` 携带官方 A2A `TaskStatusUpdateEvent`（官方 SDK 序列化），并回传 `taskId` + `contextId`，省略 reserved `sessionId`。
+- 同进程、重启后和 idle handle 淘汰后优先按私有绑定调用 SDK `agents.resume({ resumeSessionId })`，保留同一个原生会话与历史。缓存句柄使用前只检查持久元数据；被删除或无法识别时释放后让 SDK exact resume 分类。只有 SDK 明确返回该 ID 的 `SessionPersistenceNotFoundError` 才创建替代原生会话，并更新对应 native ID；A2A contextId、聊天会话 ID 和 wire 不变。busy、损坏、权限或其他加载异常明确失败，不开新会话。
+- 新 context 及安装前没有私有映射的旧 context 首次初始化新原生会话；不按标题、时间或正文猜测历史会话，不能自动恢复或合并安装前的历史。已失败任务不会自动重试。
+- 事务先保存 pending 精确 ID，创建/恢复后必须 `sessions.flush()` 返回 true，工作区绑定成功，再原子提交 ready native ID，之后才输入 prompt。替代时保留旧 ready ID；中断恢复继续同一个 pending ID。flush/写入失败不执行输入；映射写入失败后该 store 停止工作，重新加载磁盘状态前不会再随机创建。映射文件不得由多个插件实例同时写入。
+- `payload.sessionId` 仍然 reserved，不参与执行、context 选择、恢复或去重签名；原生 ID 只在节点私有映射中存在，不回传到 payload。原生历史恢复与下文的持久 dispatch 账本分别负责会话历史和请求去重。
 
 ### Outer dispatch 幂等边界
 
-- 节点在创建 task/context/session 之前，以 outer envelope `id` claim 一个进程内有界账本项；请求签名覆盖 `toNodeId`、outer `correlationId`、`payloadType` 和完整 `payload`，不包含重试时可变化的 envelope 时间戳。
+- 节点在创建 task/context/runtime 之前，以 outer envelope `id` 保存持久 journal 预留并 claim 进程内有界账本项；请求签名覆盖 `toNodeId`、outer `correlationId`、`payloadType` 和 `payload.dsh/a2a`，不包含 reserved sessionId 或可变化的 envelope 时间戳。
 - 同一 `id` 的完全相同请求在原任务 active 时被忽略，不会重复创建 task/context/session 或再次调用 agent；原任务继续用该 `id` 回报。
-- 原任务 terminal 后，完全相同的请求重放账本保存的同一个完整终态 envelope，因此 taskId/contextId/sessionId、正文或失败、messageId、return envelope id 与时间戳都不变。
-- 在可信 context/session 尚未建立时（例如达到并发上限、新建 DSH session 失败、未知 context 且没有 session），节点通过官方 SDK 生成 pre-session terminal `failed`：保留 outer correlation，携带非空 opaque A2A taskId/contextId/messageId，同时省略尚未确认的 DSH sessionId；已有请求/已生成 contextId 时复用，否则随机生成，绝不从 outer correlation 或 DSH session 派生。发送前同样先写入幂等账本。已有可信 context 的拒绝必须回传注册表中的完整权威 pair。
-- 同一 `id` 携带不同 payload/context/session/workspace 属于协议冲突：节点明确记录错误并拒绝执行，同时保留原任务的权威结果。不能用同一 correlation 上报第二个终态，否则服务端无法区分冲突结果与原任务结果。
-- 该账本默认保留最近 1000 项，且**只保证同一节点进程内幂等**。节点进程重启或终态项因容量被淘汰后，节点无法独立保证 exactly-once；跨重启 exactly-once 需要另行引入节点持久化。当前实现不会假称通过 context/session 恢复获得了跨重启幂等。
+- 原任务 terminal 后，完全相同的请求重放账本保存的同一个完整终态 envelope，因此 taskId/contextId、正文或失败、messageId、return envelope id 与时间戳都不变。
+- 在 runtime 尚未建立时（例如达到并发上限或新建 handle 失败），节点通过官方 SDK 生成 terminal `failed`：保留 outer correlation，携带非空 opaque A2A taskId/contextId/messageId，并省略 reserved sessionId；已有请求/已生成 contextId 时复用，否则随机生成，绝不从 outer correlation 或 DSH session 派生。发送前同样先写入幂等账本。
+- 同一 `id` 携带不同 a2a/context/dsh.workspace/dsh.execution 属于协议冲突：节点明确记录错误并拒绝执行，同时保留原任务的权威结果。reserved sessionId 的改动不改变签名。不能用同一 correlation 上报第二个终态，否则服务端无法区分冲突结果与原任务结果。
+- 进程内账本默认保留最近 1000 项；私有 schema3 journal 另行保存 dispatch 签名、任务身份、最后事件和历史答案。保留 journal 时，重启后的相同 dispatch 重放已保存结果，不重新执行；未完成任务转为稳定的失败结果。持久化失败明确报错。该保证依赖 journal 的完整保留，不等同于模型或外部工具副作用的事务 exactly-once。
 
 ## 卸载清理
 
@@ -118,7 +165,67 @@ src/
 ├── cluster-view.tsx         集群面板组件（轮询）
 ├── protocol.ts              真实契约类型 + 配置 + 事件白名单
 ├── connection/              hub-connection（连接/注册/心跳/上报/A2A）+ reconnect-policy
-├── task/                    task-intake（双通道接入）+ task-registry + task-completion
+├── task/                    task-intake（DSH 命名空间 A2A 接入）+ task-registry + task-completion
 ├── events/                  event-relay（订阅/白名单/脱敏）+ event-buffer（聚合/断线缓冲）
 └── services/                cluster-service（TypertRemoteService）+ log-buffer
 ```
+
+## Delegation execution selection
+
+`dsh.a2a.message` requires a sibling `payload.dsh` object with `workspace` and `execution`; official A2A JSON stays at `payload.a2a`. The DSH block cannot be omitted; `{}` uses an existing binding or an explicit, resolvable node default. Missing defaults fail loudly. A present block must be an object and cannot contain unknown fields. Bare `a2a.*`, ChatGPT wire prefixes/blocks, dual node blocks, and top-level `workspace` or `execution` (including mixed old/new wrappers) are rejected before dispatch claiming, deduplication, or task/context creation. `sessionId` stays reserved at the wrapper root and never selects recovery state.
+When omitted, new agents resolve the node's default preset and model selection. Existing contexts retain their original agent.
+When supplied, `agentPreset`, `provider`, and `model` are required; `reasoningEffort` is optional and uses the selected model's default when omitted.
+The node validates the exact model selection through `llm.resolveCallConfig` and mounts the named preset before prompting. Invalid or unsupported selections fail; no substitution occurs.
+Execution configuration participates in dispatch deduplication and is immutable within an A2A context. Changing it requires a new context. Upgrade server and node plugin together; old nodes do not understand this field.
+
+## ClusterLink v3 capabilities
+
+Register includes `protocolVersion:3`; NodeType is display metadata. Actual
+`dsh.a2a` and `dsh.web-authorization` modules report schemaVersion1 catalogs.
+Handlers and the return gate are installed before a JSON-object report and
+matching `readyNode({capabilityRevision})`. Each connection starts revision1;
+new snapshots require a matching ready. Lost ack preserves the exact pending
+report, recovered by the next explicit/event-triggered refresh; no timer retry.
+
+The plugin declares workspaceRegistry as a required Cordis dependency. Cordis
+waits for its asynchronous Service.init to activate before applying the plugin,
+starting the Hub connection, or building the first catalog. A missing workspace
+service prevents node startup and task intake. Cold-start readiness does not
+depend on a timer or a later reconnect; context/native identity files are retained.
+
+DSH directories use only public SDK workspaceRegistry.list/get,
+agentPresets.list/resolve, llm.listProviders/listModels/resolveModelInfo and
+agentDefaultModel.currentSelection. Preset diagnostics become short reason
+codes. Unknown reasoning stays absent, efforts=[] means unsupported, defaults
+are checked against the same provider/model snapshot. No remote model discovery.
+The real SDK exposes settings/document-updated and llm/adapters-updated; these
+coalesce dirty notifications. Workspace changes have no confirmed SDK event, so
+startup/reconnect/manager refresh re-read them. Heartbeat never rebuilds catalogs.
+Web tokens follow matching ready through private reportWebAuthorization only.
+
+### Isolated reproducible verification
+
+The integration bootstrap and `test:sdk` runner require this plugin at
+`.dsh/dsh-node-agent` inside the Sunset checkout (with `Sunset.slnx`), an installed
+`dsh-local` container and the stated local image. They are not standalone-clone
+test commands. Unit tests and builds require the matching public SDK dependencies.
+
+`tests/fixture/bootstrap-capabilities-stage.mjs --root
+.tmp/cluster-link-capability-model/execution/plugin-stage` reads only installed
+public package/type/lib files from `dsh-local` container, exports dependency+peer
+closure and npm, verifies public SDK 0.1.7-rc.1/single physical instances and
+per-file hashes. The target must be empty. No old stage, profile, authentication,
+network installation or deployed plugin is an input. `--container` selects an
+explicit installed source. Use validation instead of execution for independent
+acceptance. Run build:host/test in that stage. `tests/cold-start.test.mjs` uses real Cordis
+with a deferred Service.init and the actual plugin/report flow; it checks the
+activation gate, missing-service behavior, first ready catalog and identity bytes. `npm run test:sdk -- --root
+.tmp/cluster-link-capability-model/execution/fixture/real-sdk` launches an
+isolated disposable local image with network disabled, readonly SDK stage and
+a unique .tmp fixture root. It creates real SDK native history, restarts the
+runtime, resumes the exact ID and checks busy/not-found boundaries without a
+model call. It stops/removes its own container and writes a JSON report.
+
+v3 hard cut requires the maintenance/data-upgrade/Host-first sequence in the
+project capability contract. Keep original NodeId/Key/context/correlation/native
+sidecar identities. This implementation work does not deploy or log in.

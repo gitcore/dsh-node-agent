@@ -102,6 +102,8 @@ export class TaskRegistry {
    * original terminal wire envelope. Reusing an ID for different request data
    * is a protocol conflict and never executes.
    */
+  dispatchState(correlationId:string): boolean { return this.dispatches.has(correlationId); }
+
   claimDispatch(correlationId: string, requestSignature: string): DispatchClaim {
     const existing = this.dispatches.get(correlationId);
     if (existing) {

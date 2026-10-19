@@ -82,6 +82,7 @@ export declare class TaskRegistry {
      * original terminal wire envelope. Reusing an ID for different request data
      * is a protocol conflict and never executes.
      */
+    dispatchState(correlationId: string): boolean;
     claimDispatch(correlationId: string, requestSignature: string): DispatchClaim;
     /** Attach generated A2A identity to an already claimed outer dispatch. */
     bindDispatch(correlationId: string, taskId: string, contextId: string): void;

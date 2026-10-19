@@ -6,23 +6,28 @@
  * Semantics follow A2A v1.0 §3.4 plus the frozen DSH policy in
  * docs/todolist/pending/02-agent-user-clusterlink-inbox-consumer.md:
  *  - contextId is the sole persisted A2A conversation identifier;
- *  - DSH/SignalR runtime sessions are transient and never participate in
- *    conversation identity, recovery, or payload correlation;
+ *  - native DSH sessions are privately bound to contextId and resumed by exact
+ *    session identity; runtime handles remain transient and never become wire IDs;
  *  - taskId identifies one stateful task record inside that context;
  *  - server-owned IDs: unknown taskIds are TaskNotFoundError; a supplied
- *    contextId is rehydrated after a node restart without recreating any
- *    runtime session; and new tasks get server-generated taskIds on the A2A
+ *    contextId is rehydrated after a node restart with its durable native binding; and new tasks get server-generated taskIds on the A2A
  *    channel;
  *  - prompts into one context are strictly serialized (submitted FIFO ->
  *    working -> terminal); payload dispatches cannot hold input-required.
  */
+import type {} from "@deepseek-ai/dsh-user-questions";
+import { QuestionJournal, question, answer, readResponse, type NativeRequest, type NativeAnswer } from "./user-questions.js";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { SessionPersistenceNotFoundError } from "@deepseek-ai/dsh-session-persistence";
+import { RuntimeContextStore } from "./runtime-context-store.js";
 import { Message, TaskState as A2aTaskState, TaskStatusUpdateEvent } from "@a2a-js/sdk";
 import type { Context } from "@deepseek-ai/cordis";
-import { SessionId } from "@deepseek-ai/dsh-session";
-import { createUserMessage } from "@deepseek-ai/dsh-llm";
+import type { AgentPresetRegistry } from "@deepseek-ai/dsh-agent-preset-registry";
+import { SessionId, type Session, type SessionEvent } from "@deepseek-ai/dsh-session";
+import { createUserMessage, ReasoningEffortId, type LlmRuntime } from "@deepseek-ai/dsh-llm";
 import { installModelSelection, type AgentHandle, type ModelSelection } from "@deepseek-ai/dsh-agent";
-import type { A2AMessage, ClusterLinkPayloadEnvelope, PluginConfig } from "../protocol.js";
+import { DSH_A2A_PAYLOAD_TYPES, readDshA2APayload, readExecution, type A2AClusterLinkPayload, type DshExecutionOptions, type A2AMessage, type ClusterLinkPayloadEnvelope, type PluginConfig } from "../protocol.js";
 import { errorMessage, type HubConnectionManager } from "../connection/hub-connection.js";
 import { ContextRegistry } from "./context-registry.js";
 import { isTerminalState, type TaskSource, type TaskState, type TaskRegistry } from "./task-registry.js";
@@ -37,7 +42,7 @@ export interface IntakeCounters {
 }
 
 interface DefaultModelService {
-  currentSelection?: () => ModelSelection;
+  currentSelection: () => ModelSelection;
 }
 
 type StatusReport = { kind: string; message?: string };
@@ -69,7 +74,7 @@ function canonicalRequestSignature(envelope: ClusterLinkPayloadEnvelope): string
     // field with no current behavior, so changing it cannot make a duplicate
     // ClusterLink dispatch conflict with its authoritative request.
     payload: {
-      workspace: envelope.payload.workspace,
+      dsh: envelope.payload.dsh,
       a2a: envelope.payload.a2a,
     },
   }));
@@ -105,9 +110,12 @@ function statusUpdateEventJson(taskId: string, contextId: string, state: TaskSta
 }
 
 export class TaskIntake {
-  private readonly selection: ModelSelection | undefined;
   /** Live agent handles keyed by A2A contextId. */
+  private readonly questions: QuestionJournal;
+  private readonly pendingQuestions = new Map<string, { handle: string; runtimeAgentId: string; resolve: (value: NativeAnswer) => void; reject: (error: Error) => void }>();
+  private readonly continuationWaits = new Map<string, { returned: boolean; timer: ReturnType<typeof setTimeout> }>();
   private readonly handles = new Map<string, AgentHandle>();
+  private readonly acquiring = new Map<string, Promise<AgentHandle>>();
   /** Runtime agent ids are callback-routing details only; never persisted. */
   private readonly contextByRuntimeAgentId = new Map<string, string>();
   /** Per-context turn FIFO: prompts into one conversation never interleave. */
@@ -124,24 +132,24 @@ export class TaskIntake {
     private readonly relay: EventRelay,
     private readonly log: Logger,
     private readonly counters: IntakeCounters,
-  ) {
-    try {
-      const service = ctx.get("agentDefaultModel") as DefaultModelService | undefined;
-      this.selection = typeof service?.currentSelection === "function" ? service.currentSelection() : undefined;
-    } catch {
-      this.selection = undefined;
-    }
-  }
+    private readonly bindings: RuntimeContextStore,
+  ) { this.questions = new QuestionJournal(config.contextBindingsFile + ".interactions.json"); }
 
   onPayloadDispatched(envelope: ClusterLinkPayloadEnvelope): void {
     const correlationId = contextIdOf(envelope?.id);
-    if (envelope?.payloadType !== "dsh.a2a.message" || !correlationId || !envelope.payload?.a2a) {
+    if (envelope?.payloadType !== DSH_A2A_PAYLOAD_TYPES.message || !correlationId) {
       this.log.warn("intake", "invalid dsh.a2a.message payload");
       return;
     }
     let message: A2AMessage;
+    let payload: A2AClusterLinkPayload;
     try {
-      message = Message.fromJSON(envelope.payload.a2a as never);
+      payload = readDshA2APayload(envelope.payload);
+      if ((payload.a2a as Record<string, unknown>).metadata) {
+        void this.respondToQuestion(envelope, payload).catch(error => this.rejectQuestionResponse(envelope, payload, error));
+        return;
+      }
+      message = Message.fromJSON(payload.a2a as never);
     } catch (error) {
       this.log.error("intake", `invalid A2A message (dispatchId=${envelope.id}): ${errorMessage(error)}`);
       return;
@@ -154,8 +162,16 @@ export class TaskIntake {
       this.log.warn("intake", `a2a message without text parts (dispatchId=${envelope.id})`);
       return;
     }
-    this.log.info("intake", `dispatch ${envelope.id} contextId=${JSON.stringify(contextIdOf(message.contextId))} workspaceHint=${JSON.stringify(envelope.payload.workspace ?? null)}`);
+    this.log.info("intake", `dispatch ${envelope.id} contextId=${JSON.stringify(contextIdOf(message.contextId))} workspaceHint=${JSON.stringify(payload.dsh?.workspace ?? null)}`);
 
+    let durable: ReturnType<QuestionJournal["reserve"]>;
+    try { durable=this.questions.reserve(correlationId,canonicalRequestSignature(envelope)); }
+    catch(error) { this.log.error("intake", `outer dispatch correlation conflict rejected: ${correlationId}: ${errorMessage(error)}`, correlationId); return; }
+    if(durable.duplicate && !this.registry.dispatchState(correlationId)) {
+      if(durable.event) void this.hub.reportPayload({id:randomUUID(),toNodeId:"server",correlationId,payloadType:DSH_A2A_PAYLOAD_TYPES.taskStatusUpdate,payload:{a2a:durable.event},timestampUtc:new Date().toISOString()}).catch(error=>this.log.error("intake",`durable replay failed: ${errorMessage(error)}`));
+      else this.log.error("intake","Previous dispatch admission was interrupted; refusing to execute it again",correlationId);
+      return;
+    }
     const claim = this.registry.claimDispatch(correlationId, canonicalRequestSignature(envelope));
     if (claim.kind === "duplicate-active") {
       this.log.info("intake", `duplicate active outer dispatch ${correlationId} ignored; original task remains authoritative`, claim.taskId ?? correlationId);
@@ -185,7 +201,8 @@ export class TaskIntake {
       generateTaskId: true,
       prompt,
       contextId: contextIdOf(message.contextId),
-      workspaceHint: envelope.payload.workspace,
+      workspaceHint: payload.dsh?.workspace,
+      execution: payload.dsh?.execution,
       correlationId,
     } satisfies Parameters<TaskIntake["accept"]>[0];
     void this.accept(request).catch(async (error) => {
@@ -220,9 +237,11 @@ export class TaskIntake {
     prompt: string;
     contextId?: string;
     workspaceHint?: unknown;
+    execution?: DshExecutionOptions;
     correlationId: string;
   }): Promise<void> {
     const { channel, requestedTaskId, prompt } = request;
+    if (request.execution !== undefined) request.execution = readExecution(request.execution);
 
     if (this.registry.activeCount() >= this.config.maxConcurrency) {
       this.log.warn("intake", `max concurrency (${this.config.maxConcurrency}) reached; rejecting ${requestedTaskId ?? "(new)"}`, requestedTaskId);
@@ -234,18 +253,18 @@ export class TaskIntake {
     // a new server-generated task, or start a brand-new conversation.
     if (requestedTaskId === undefined) {
       if (request.contextId && !this.contexts.has(request.contextId)) {
-        // A node restart loses only runtime handles. The durable A2A context
-        // is recreated locally without attempting to recover a SignalR/DSH
-        // session or consulting the reserved payload.sessionId field.
+        // Restore the A2A identity; acquireSessionHandle resolves the private durable native binding.
+        // The reserved payload.sessionId never controls recovery.
+        const saved = this.bindings.get(request.contextId);
         this.contexts.restore(request.contextId, {
-          resolved: undefined,
-          hint: typeof request.workspaceHint === "string" ? request.workspaceHint : undefined,
-        });
+          resolved: saved?.workspace ?? saved?.cwd,
+          hint: saved ? saved.workspaceHint : typeof request.workspaceHint === "string" ? request.workspaceHint : undefined,
+        }, saved ? saved.execution : request.execution);
       }
       if (request.contextId) {
         const record = this.contexts.get(request.contextId);
         if (!record) return;
-        const conflict = this.checkBindingConflicts(record, request);
+        const conflict = await this.checkBindingConflicts(record, request);
         if (conflict) {
           this.log.warn("intake", `a2a message rejected: ${conflict}`, request.contextId);
           await this.reportWith("(unresolved)", request.contextId, { kind: STATUS_REPORTS.FAILED, message: conflict }, request.correlationId);
@@ -273,17 +292,10 @@ export class TaskIntake {
         await this.reportWith(requestedTaskId, request.contextId, { kind: STATUS_REPORTS.FAILED, message: "contextId does not match the referenced task" }, request.correlationId);
         return;
       }
-      const conflict = this.checkBindingConflicts(contextRecord, request);
+      const conflict = await this.checkBindingConflicts(contextRecord, request);
       if (conflict) {
         this.log.warn("intake", `${channel} task ${requestedTaskId} rejected: ${conflict}`, requestedTaskId);
         await this.reportWith(requestedTaskId, liveRecord.contextId, { kind: STATUS_REPORTS.FAILED, message: conflict }, request.correlationId);
-        return;
-      }
-      if (liveRecord.state === "input-required") {
-        // Only a follow-up on the same taskId continues a held task.
-        this.registry.transition(requestedTaskId, "working");
-        this.log.info("intake", `task ${requestedTaskId} resumes from input-required`, requestedTaskId);
-        this.enqueueRun(liveRecord.contextId, requestedTaskId, prompt);
         return;
       }
       if (!isTerminalState(liveRecord.state)) {
@@ -333,7 +345,7 @@ export class TaskIntake {
       await this.reportWith(requestedTaskId, request.contextId, { kind: STATUS_REPORTS.FAILED, message: "contextId does not match the referenced task" }, request.correlationId);
       return;
     }
-    const conflict = this.checkBindingConflicts(contextRecord, request);
+    const conflict = await this.checkBindingConflicts(contextRecord, request);
     if (conflict) {
       this.log.warn("intake", `${channel} task ${requestedTaskId} rejected: ${conflict}`, requestedTaskId);
       await this.reportWith(requestedTaskId, knownTaskContext, { kind: STATUS_REPORTS.FAILED, message: conflict }, request.correlationId);
@@ -350,7 +362,7 @@ export class TaskIntake {
   }
 
   /** First contact (or a context-less dispatch): create context + task. */
-  private async startNewContextTask(channel: TaskSource, taskId: string, request: { prompt: string; contextId?: string; workspaceHint?: unknown; correlationId: string }): Promise<void> {
+  private async startNewContextTask(channel: TaskSource, taskId: string, request: { prompt: string; contextId?: string; workspaceHint?: unknown; execution?: DshExecutionOptions; correlationId: string }): Promise<void> {
     // Server-owned context policy: an explicit but unknown contextId cannot be
     // accepted and MUST NOT be replaced by a generated one.
     if (request.contextId && !this.contexts.has(request.contextId)) {
@@ -359,11 +371,11 @@ export class TaskIntake {
       return;
     }
 
-    // Known contextId + new task reuses only the A2A conversation identity.
+    // Known contextId + new task reuses its A2A identity and durable native session.
     if (request.contextId) {
       const existing = this.contexts.get(request.contextId);
       if (!existing) return;
-      const knownConflict = this.checkBindingConflicts(existing, request);
+      const knownConflict = await this.checkBindingConflicts(existing, request);
       if (knownConflict) {
         this.log.warn("intake", `${channel} task ${taskId} rejected: ${knownConflict}`, taskId);
         await this.reportWith(taskId, request.contextId, { kind: STATUS_REPORTS.FAILED, message: knownConflict }, request.correlationId);
@@ -375,24 +387,17 @@ export class TaskIntake {
     }
 
     const workspace = await resolveWorkspace(this.ctx, this.config, request.workspaceHint, this.log);
-    const cwd = workspace?.path ?? this.config.workspace;
+    const cwd = workspace.path;
     if (workspace) this.log.info("intake", `task ${taskId} -> workspace ${workspace.path}`, taskId);
 
     // Provisional context record; rolled back if a transient runtime handle
     // cannot be created. Its runtime id never leaves this process.
-    const record = this.contexts.create(request.contextId ?? randomUUID(), { resolved: workspace?.path, hint: typeof request.workspaceHint === "string" ? request.workspaceHint : undefined });
+    const record = this.contexts.create(request.contextId ?? randomUUID(), { resolved: workspace?.path, hint: typeof request.workspaceHint === "string" ? request.workspaceHint : undefined }, request.execution);
     const contextId = record.contextId;
     this.log.info("intake", `creating context ${contextId}${request.contextId ? "" : " (generated)"}`, taskId);
     try {
       const handle = await this.acquireSessionHandle(contextId, cwd);
-      if (workspace) {
-        try {
-          await workspace.attach(handle.agent.session.id);
-        } catch (error) {
-          this.log.warn("intake", `workspace attach failed for context ${contextId}: ${errorMessage(error)}`, taskId);
-        }
-      }
-      this.log.info("intake", `context ${contextId} started with a transient runtime handle`, taskId);
+      this.log.info("intake", `context ${contextId} started with its durable native binding`, taskId);
     } catch (error) {
       this.contexts.delete(contextId);
       this.counters.failedTasks++;
@@ -409,6 +414,7 @@ export class TaskIntake {
   private beginAndQueue(taskId: string, contextId: string, channel: TaskSource, prompt: string, correlationId: string): void {
     this.registry.bindDispatch(correlationId, taskId, contextId);
     this.registry.begin(taskId, contextId, channel, correlationId);
+    this.questions.start(taskId, contextId, correlationId);
     void this.emitStatus(taskId, "submitted");
     this.contexts.enqueueTask(contextId, taskId);
     this.pendingTurns.set(taskId, prompt);
@@ -416,9 +422,13 @@ export class TaskIntake {
   }
 
   /** Workspace binding checks against an existing context. */
-  private checkBindingConflicts(record: { workspaceHint?: string }, request: { workspaceHint?: unknown }): string | undefined {
-    if (typeof request.workspaceHint === "string" && record.workspaceHint && request.workspaceHint !== record.workspaceHint) {
-      return `workspace conflict: context is bound to ${JSON.stringify(record.workspaceHint)}`;
+  private async checkBindingConflicts(record: { workspace?: string; workspaceHint?: string; execution?: DshExecutionOptions }, request: { workspaceHint?: unknown; execution?: DshExecutionOptions }): Promise<string | undefined> {
+    if (request.execution !== undefined && JSON.stringify(record.execution) !== JSON.stringify(request.execution))
+      return "execution configuration conflict: start a new context to change preset, model or reasoning effort";
+    if (typeof request.workspaceHint === "string") {
+      const requested = await resolveWorkspace(this.ctx, this.config, request.workspaceHint, this.log);
+      const bound = record.workspace ?? (await resolveWorkspace(this.ctx, this.config, record.workspaceHint, this.log)).path;
+      if (requested.path !== bound) return "workspace conflict: start a new context to change workspace";
     }
     return undefined;
   }
@@ -467,29 +477,17 @@ export class TaskIntake {
       // resolved workspace — so the session would otherwise land in the default
       // workspace ("未分组"). Resolve the hint once here, cache the path, and
       // attach the session so it groups under the workspace.
-      let workspacePath = context.workspace;
-      let workspace: WorkspaceTarget | undefined;
-      if (!workspacePath && context.workspaceHint) {
-        workspace = await resolveWorkspace(this.ctx, this.config, context.workspaceHint, this.log);
-        if (workspace) {
-          workspacePath = workspace.path;
-          context.workspace = workspacePath;
-        }
-      }
-      const handle = await this.acquireSessionHandle(contextId, workspacePath ?? this.config.workspace);
-      if (workspace) {
-        try {
-          await workspace.attach(handle.agent.session.id);
-        } catch (error) {
-          this.log.warn("intake", `workspace attach failed for context ${contextId}: ${errorMessage(error)}`, taskId);
-        }
-      }
+      const workspace = await resolveWorkspace(this.ctx, this.config, context.workspaceHint ?? context.workspace, this.log);
+      if (context.workspace && context.workspace !== workspace.path) throw new Error("context-binding-workspace-conflict");
+      context.workspace = workspace.path;
+      const handle = await this.acquireSessionHandle(contextId, workspace.path);
+      await workspace.attach(handle.agent.session.id);
       const { agent } = handle;
       await agent.whenIdle();
       const firstSeq = agent.session.seq;
       agent.followup(createUserMessage({ content: [{ type: "text", text: prompt }], source: { kind: "user" } }));
       await agent.whenIdle();
-      await this.ctx.sessions.flush(agent.session);
+      if (!await this.ctx.sessions.flush(agent.session)) throw new Error("native-session-persistence-unavailable");
 
       const outcome = summarizeOutcome(agent.session.snapshotEvents(), firstSeq);
       if (outcome.finishReason === "blocked") {
@@ -566,30 +564,135 @@ export class TaskIntake {
       id: randomUUID(),
       toNodeId: "server",
       correlationId: record.correlationId,
-      payloadType: "dsh.a2a.task-status-update",
+      payloadType: DSH_A2A_PAYLOAD_TYPES.taskStatusUpdate,
       payload: {
-        a2a: statusUpdateEventJson(taskId, record.contextId, state, messageText),
+        a2a: this.questions.event(taskId, statusUpdateEventJson(taskId, record.contextId, state, messageText), state === "input-required", isTerminalState(state)),
       },
       timestampUtc: new Date().toISOString(),
     };
+    if (isTerminalState(state)) { const wait = this.continuationWaits.get(taskId); if (wait) clearTimeout(wait.timer); this.continuationWaits.delete(taskId); }
     if (isTerminalState(state)) this.registry.completeDispatch(record.correlationId, envelope);
     await this.hub.reportPayload(envelope);
   }
 
-  private async acquireSessionHandle(contextId: string, cwd: string): Promise<AgentHandle> {
+  private acquireSessionHandle(contextId: string, cwd: string): Promise<AgentHandle> {
+    const pending = this.acquiring.get(contextId);
+    if (pending) return pending;
+    const operation = this.loadSessionHandle(contextId, cwd);
+    this.acquiring.set(contextId, operation);
+    void operation.finally(() => { if (this.acquiring.get(contextId) === operation) this.acquiring.delete(contextId); }).catch(() => {});
+    return operation;
+  }
+
+  private async loadSessionHandle(contextId: string, cwd: string): Promise<AgentHandle> {
+    if (!this.ctx.sessionPersistence) throw new Error("native-session-persistence-unavailable");
+    const context = this.contexts.get(contextId);
+    if (!context) throw new Error("context-binding-unavailable");
     const existing = this.handles.get(contextId);
-    if (existing) return existing;
-    const handle = await this.ctx.agents.create({
-      sessionId: SessionId(randomUUID()),
-      meta: { cwd },
-      agentOptions: this.selection ? { provider: this.selection.provider, model: this.selection.model } : undefined,
-      setup: (agentCtx) => {
-        if (this.selection) installModelSelection(agentCtx, { current: this.selection, assembled: void 0 });
-      },
-    });
-    this.handles.set(contextId, handle);
-    this.contextByRuntimeAgentId.set(handle.agent.session.id, contextId);
-    return handle;
+    if (existing) {
+      const snapshot = await this.ctx.sessionPersistence.stat(existing.agent.session.id);
+      if (snapshot) {
+        const saved = this.bindings.get(contextId);
+        if (!saved || saved.nativeSessionId !== existing.agent.session.id || saved.cwd !== cwd
+          || saved.workspaceHint !== context.workspaceHint || !isDeepStrictEqual(saved.execution, context.execution)
+          || snapshot.header.id !== saved.nativeSessionId || snapshot.header.cwd !== saved.cwd || snapshot.header.agentPreset !== saved.preset)
+          throw new Error("context-binding-native-header-conflict");
+        return existing;
+      }
+      // A deleted native session must not continue through a cached in-memory handle.
+      this.handles.delete(contextId);
+      this.contextByRuntimeAgentId.delete(existing.agent.session.id);
+      await existing.dispose();
+    }
+    const presets = this.ctx.get("agentPresets") as AgentPresetRegistry | undefined;
+    if (!presets) throw new Error("DSH agent preset service is unavailable; refusing to create an unconfigured execution agent");
+    let binding = this.bindings.get(contextId);
+    let resolvedPreset: { id: string; broken?: string } | undefined;
+    if (binding) {
+      if (binding.cwd !== cwd || binding.workspaceHint !== context.workspaceHint || !isDeepStrictEqual(binding.execution, context.execution))
+        throw new Error("context-binding-workspace-or-execution-conflict");
+    } else {
+      const preset = await presets.resolve(context.execution?.agentPreset);
+      resolvedPreset = preset;
+      if (preset.broken) throw new Error(`DSH agent preset ${preset.id} is unavailable: ${preset.broken}`);
+      const modelService = this.ctx.get("agentDefaultModel") as DefaultModelService | undefined;
+      if (!modelService || typeof modelService.currentSelection !== "function") throw new Error("DSH default model service is unavailable");
+      let selection: ModelSelection = context.execution ? {
+        provider: context.execution.provider, model: context.execution.model,
+        ...(context.execution.reasoningEffort === undefined ? {} : { reasoningEffort: ReasoningEffortId(context.execution.reasoningEffort) }),
+      } : modelService.currentSelection();
+      {
+        const llm = this.ctx.get("llm") as LlmRuntime | undefined;
+        if (!llm) throw new Error("DSH model capability service is unavailable");
+        const resolved = await llm.resolveCallConfig(selection);
+        selection = { provider: resolved.provider, model: resolved.model,
+          ...(resolved.reasoningEffort === undefined ? {} : { reasoningEffort: resolved.reasoningEffort }) };
+      }
+      binding = { contextId, nativeSessionId: null, pendingSessionId: randomUUID(), cwd,
+        ...(context.workspaceHint ? { workspaceHint: context.workspaceHint } : {}),
+        ...(context.workspace ? { workspace: context.workspace } : {}),
+        ...(context.execution ? { execution: context.execution } : {}), preset: preset.id, selection };
+      // Reserve one exact identity before creation. A restart can finish this reservation without guessing.
+      this.bindings.save(binding);
+    }
+    const preset = resolvedPreset ?? await presets.resolve(binding.preset);
+    if (preset.broken || preset.id !== binding.preset) throw new Error("context-binding-preset-unavailable");
+    const selection = binding.selection;
+    const setup = async (agentCtx: Context) => {
+      installModelSelection(agentCtx, { current: selection, assembled: void 0 });
+      await presets.mount(agentCtx, binding!.preset);
+      agentCtx.on("session/event", (session: Session, event: SessionEvent) => {
+        if (this.contextByRuntimeAgentId.get(session.id) !== contextId || event.type !== "step/start") return;
+        const task = this.contexts.get(contextId)?.activeTaskId;
+        if (task && this.continuationWaits.get(task)?.returned) void this.confirmQuestionContinuation(task);
+      });
+      agentCtx.on("user-questions/request", async (request: NativeRequest) => this.captureQuestion(contextId, request));
+    };
+    const resume = async (id: string): Promise<AgentHandle> => {
+      const snapshot = await this.ctx.sessionPersistence.stat(SessionId(id));
+      if (snapshot && (snapshot.header.id !== id || snapshot.header.cwd !== binding!.cwd || snapshot.header.agentPreset !== binding!.preset))
+        throw new Error("context-binding-native-header-conflict");
+      const resumed = await this.ctx.agents.resume({ resumeSessionId: SessionId(id), agentOptions: selection, setup });
+      if (resumed.agent.session.id !== id || resumed.agent.session.header.cwd !== binding!.cwd || resumed.agent.session.header.agentPreset !== binding!.preset) {
+        await resumed.dispose(); throw new Error("context-binding-native-header-conflict");
+      }
+      return resumed;
+    };
+    let handle: AgentHandle | undefined;
+    try {
+      if (!binding.pendingSessionId) {
+        const id = binding.nativeSessionId!;
+        try { handle = await resume(id); }
+        catch (error) {
+          if (!(error instanceof SessionPersistenceNotFoundError) || error.sessionId !== id) throw error;
+          // Only a definite SDK not-found permits replacement. Preserve the old ready ID until commit.
+          binding = { ...binding, pendingSessionId: randomUUID() }; this.bindings.save(binding);
+        }
+      }
+      if (!handle) {
+        const id = binding.pendingSessionId!;
+        try { handle = await resume(id); }
+        catch (error) {
+          if (!(error instanceof SessionPersistenceNotFoundError) || error.sessionId !== id) throw error;
+          handle = await this.ctx.agents.create({ sessionId: SessionId(id), meta: { cwd: binding.cwd, agentPreset: binding.preset }, agentOptions: selection, setup });
+        }
+        if (handle.agent.session.id !== id) throw new Error("context-binding-native-id-conflict");
+        if (!await this.ctx.sessions.flush(handle.agent.session)) throw new Error("native-session-persistence-unavailable");
+        if (binding.workspace) {
+          const workspace = await resolveWorkspace(this.ctx, this.config, binding.workspace, this.log);
+          if (!workspace || workspace.path !== binding.cwd) throw new Error("context-binding-workspace-unavailable");
+          await workspace.attach(id);
+        }
+        this.bindings.save({ ...binding, nativeSessionId: id, pendingSessionId: null });
+      }
+      if (handle.agent.session.id !== (binding.pendingSessionId ?? binding.nativeSessionId)) throw new Error("context-binding-native-id-conflict");
+      this.handles.set(contextId, handle);
+      this.contextByRuntimeAgentId.set(handle.agent.session.id, contextId);
+      return handle;
+    } catch (error) {
+      if (handle) { try { await handle.dispose(); } catch { /* Original provisioning failure remains authoritative. */ } }
+      throw error;
+    }
   }
 
   /** Used only by EventRelay for transient local callback attribution. */
@@ -609,7 +712,7 @@ export class TaskIntake {
     fallbackCorrelationId?: string,
   ): Promise<boolean> {
     const record = this.registry.get(taskId);
-    const correlationId = record?.correlationId ?? fallbackCorrelationId;
+    const correlationId = fallbackCorrelationId ?? record?.correlationId;
     if (!correlationId) {
       this.log.warn("intake", `cannot report ${event.kind}: no established DSH task correlation`, taskId);
       return false;
@@ -626,9 +729,9 @@ export class TaskIntake {
       id: randomUUID(),
       toNodeId: "server",
       correlationId,
-      payloadType: "dsh.a2a.task-status-update",
+      payloadType: DSH_A2A_PAYLOAD_TYPES.taskStatusUpdate,
       payload: {
-        a2a: statusUpdateEventJson(reportTaskId, reportContextId, "failed", event.message),
+        a2a: this.questions.rejection(reportTaskId, reportContextId, correlationId, (task, context) => statusUpdateEventJson(task, context, "failed", event.message)),
       },
       timestampUtc: new Date().toISOString(),
     };
@@ -649,9 +752,11 @@ export class TaskIntake {
         if (busy.has(contextId)) continue;
         if (this.handles.size - disposed.length <= keep) break;
         try {
+          if (!await this.ctx.sessions.flush(handle.agent.session)) throw new Error("native-session-persistence-unavailable");
           await handle.dispose();
-        } catch {
-          /* ignore */
+        } catch (error) {
+          this.log.warn("intake", `idle handle persistence/dispose failed: ${errorMessage(error)}`);
+          continue;
         }
         this.handles.delete(contextId);
         this.contextByRuntimeAgentId.delete(handle.agent.session.id);
@@ -663,8 +768,82 @@ export class TaskIntake {
     }
   }
 
+  private async captureQuestion(contextId: string, native: NativeRequest): Promise<NativeAnswer> {
+    const context = this.contexts.get(contextId); const taskId = context?.activeTaskId;
+    const runtimeId = native.agent?.session.id;
+    if (!taskId || !runtimeId || this.contextByRuntimeAgentId.get(runtimeId) !== contextId || this.handles.get(contextId)?.agent !== native.agent
+      || this.pendingQuestions.has(taskId) || !native.signal || native.signal.aborted) throw new Error("question-owner-or-lifetime-invalid");
+    const interaction = question(native);
+    if (this.continuationWaits.get(taskId)?.returned) await this.confirmQuestionContinuation(taskId);
+    const handle = randomUUID();
+    let rejectPending!: (error: Error) => void;
+    const promise = new Promise<NativeAnswer>((resolve, reject) => { rejectPending = reject;
+      this.pendingQuestions.set(taskId, { handle, runtimeAgentId: runtimeId, resolve, reject }); });
+    const abort = () => rejectPending(new Error("ASK_ABORTED")); native.signal.addEventListener("abort", abort, { once: true });
+    try {
+      if (native.signal.aborted) abort();
+      this.questions.waiting(taskId, interaction); this.registry.transition(taskId, "input-required");
+      await this.emitStatus(taskId, "input-required");
+      const result = await promise;
+      // The awaited SDK listener now returns into the original live tool invocation.
+      const wait = this.continuationWaits.get(taskId); if (wait) wait.returned = true;
+      return result;
+    } finally { native.signal.removeEventListener("abort", abort); if (this.pendingQuestions.get(taskId)?.handle === handle) this.pendingQuestions.delete(taskId); }
+  }
+
+  private async respondToQuestion(envelope: ClusterLinkPayloadEnvelope, payload: A2AClusterLinkPayload): Promise<void> {
+    const message = payload.a2a as Record<string, unknown>; const response = readResponse(message);
+    const taskId = message.taskId as string;
+    const saved = this.questions.get(taskId);
+    if (saved.contextId !== message.contextId) throw new Error("question-context-unavailable");
+    const prior = saved.responses[response.responseId];
+    if (prior) {
+      if (JSON.stringify(prior) !== JSON.stringify(response)) throw new Error("question-response-id-conflict");
+      if (saved.terminal && saved.lastEvent) await this.hub.reportPayload({id:randomUUID(),toNodeId:"server",correlationId:saved.correlationId,payloadType:DSH_A2A_PAYLOAD_TYPES.taskStatusUpdate,payload:{a2a:structuredClone(saved.lastEvent)},timestampUtc:new Date().toISOString()});
+      return; // The original Promise was already resolved; duplicate delivery cannot cancel it.
+    }
+    const live = this.pendingQuestions.get(taskId); const record = this.registry.get(taskId);
+    if (!live || !record || record.contextId !== message.contextId || this.contextByRuntimeAgentId.get(live.runtimeAgentId) !== record.contextId) throw new Error("native-question-not-live");
+    const context = this.contexts.get(record.contextId); if (!context) throw new Error("question-context-unavailable");
+    const conflict = await this.checkBindingConflicts(context, { workspaceHint: payload.dsh?.workspace, execution: payload.dsh?.execution });
+    if (conflict) throw new Error(conflict);
+    const entry = this.questions.get(taskId); if (!entry.interaction) throw new Error("question-missing");
+    const native = answer(entry.interaction, response);
+    if (this.questions.accept(taskId, response)) {
+      const timer = setTimeout(() => { this.continuationWaits.delete(taskId); this.handles.get(record.contextId)?.agent.cancel({ kind: "disposed" }); this.settle(taskId, "failed", undefined, "native-continuation-unconfirmed", "Native answer continuation was not confirmed."); }, 15000);
+      this.continuationWaits.set(taskId, { returned: false, timer }); live.resolve(native);
+    }
+  }
+
+  private async confirmQuestionContinuation(taskId: string): Promise<void> {
+    const wait = this.continuationWaits.get(taskId); if (!wait?.returned) return;
+    clearTimeout(wait.timer); this.continuationWaits.delete(taskId);
+    this.registry.transition(taskId, "working"); await this.emitStatus(taskId, "working");
+  }
+  private async rejectQuestionResponse(envelope: ClusterLinkPayloadEnvelope, payload: A2AClusterLinkPayload, error: unknown): Promise<void> {
+    this.log.error("intake", `question response rejected: ${errorMessage(error)}`);
+    try {
+      const message = payload.a2a as Record<string, unknown>; const response = readResponse(message);
+      const taskId = message.taskId as string; const entry = this.questions.get(taskId);
+      if (entry.contextId !== message.contextId) return;
+      if (entry.terminal) {
+        if (entry.lastEvent && (entry.interaction?.id === response.interactionId || entry.responses[response.responseId] && JSON.stringify(entry.responses[response.responseId]) === JSON.stringify(response)))
+          await this.hub.reportPayload({id:randomUUID(),toNodeId:"server",correlationId:entry.correlationId,payloadType:DSH_A2A_PAYLOAD_TYPES.taskStatusUpdate,payload:{a2a:structuredClone(entry.lastEvent)},timestampUtc:new Date().toISOString()});
+        return;
+      }
+      if (entry.interaction?.id !== response.interactionId) return;
+      // Only a fully bound, structurally valid response may fail the original task.
+      answer(entry.interaction, response); this.questions.accept(taskId, response);
+      this.pendingQuestions.get(taskId)?.reject(new Error("native-answer-rejected"));
+      this.handles.get(entry.contextId)?.agent.cancel({ kind: "disposed" });
+      this.settle(taskId, "failed", undefined, "native-answer-rejected", "Native answer could not be applied to the original request.");
+    } catch (rejected) { this.log.error("intake", `invalid answer correlation: ${errorMessage(rejected)}`, envelope.id); }
+  }
+
   /** Stop and dispose every live conversation handle (plugin unload). */
   async disposeAll(): Promise<void> {
+    for (const wait of this.continuationWaits.values()) clearTimeout(wait.timer); this.continuationWaits.clear();
+    for (const pending of this.pendingQuestions.values()) pending.reject(new Error("ASK_ABORTED"));
     const handles = [...this.handles.values()];
     this.handles.clear();
     this.contextByRuntimeAgentId.clear();

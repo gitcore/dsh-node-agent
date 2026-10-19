@@ -6,8 +6,8 @@
 FROM node:22-slim
 
 # dsh version MUST match the version the plugin was developed/verified
-# against (CLI 0.1.0-rc.7, sub-packages 0.1.0-rc.8).
-RUN npm i -g @deepseek-ai/dsh@0.1.0-rc.7
+# against (CLI and public SDK packages 0.1.7-rc.1).
+RUN npm i -g @deepseek-ai/dsh@0.1.7-rc.1
 
 COPY . /opt/dsh-node-agent
 WORKDIR /opt/dsh-node-agent

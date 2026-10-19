@@ -8,6 +8,8 @@ import { HubConnection, HubConnectionBuilder, HubConnectionState, HttpTransportT
 import type { ClusterLinkPayloadEnvelope, ClusterNodeSnapshot, PluginConfig } from "../protocol.js";
 import { ReconnectPolicy } from "./reconnect-policy.js";
 import type { Logger } from "../services/log-buffer.js";
+import { CapabilityPublisher, type CapabilityDescriptor } from "../capabilities.js";
+import { reportWebAuthorization } from "./web-authorization.js";
 
 export type ConnectionState = "disconnected" | "connecting" | "connected" | "reconnecting" | "misconfigured";
 
@@ -31,6 +33,8 @@ export class HubConnectionManager {
   private connection: HubConnection | undefined;
   private _state: ConnectionState = "disconnected";
   private registered = false;
+  private generation = 0;
+  private publisher: CapabilityPublisher | undefined;
   private connectedAt = 0;
   private stopped = false;
   private heartbeatTimer: NodeJS.Timeout | undefined;
@@ -43,7 +47,9 @@ export class HubConnectionManager {
     private readonly config: PluginConfig,
     private readonly callbacks: HubCallbacks,
     private readonly log: Logger,
+    private readonly readWebToken: () => string,
     private readonly policy: ReconnectPolicy = new ReconnectPolicy(),
+    private readonly buildCapabilities: () => Promise<CapabilityDescriptor[]> = async () => { throw new Error("capability-source-required"); },
   ) {}
 
   get state(): ConnectionState {
@@ -117,6 +123,7 @@ export class HubConnectionManager {
     this.connection = connection;
 
     connection.onreconnecting((error) => {
+      this.registered = false; this.publisher = undefined; this.generation++;
       this.setState("reconnecting");
       this.log.warn("connection", `reconnecting: ${error?.message ?? "unknown"}`);
     });
@@ -126,11 +133,13 @@ export class HubConnectionManager {
       await this.register();
     });
     connection.onclose((error) => {
+      this.publisher = undefined; this.generation++;
       this.registered = false;
       this.snapshot = undefined;
       this.setState("disconnected");
       this.log.warn("connection", `closed: ${error?.message ?? "clean"}`);
     });
+    connection.on("refreshCapabilities", (request: { requestId: string }) => void this.refreshCapabilities(request.requestId));
     connection.on("payloadDispatched", (payload: ClusterLinkPayloadEnvelope) => this.safe("onPayloadDispatched", () => this.callbacks.onPayloadDispatched(payload)));
 
     this.setState("connecting");
@@ -167,21 +176,40 @@ export class HubConnectionManager {
       this.registered = false;
       return;
     }
+    this.registered = false;
+    this.publisher = undefined;
+    const generation = ++this.generation;
     try {
       const snapshot = await connection.invoke("registerNode", {
+        protocolVersion: 3,
         nodeId: this.config.nodeId,
         nodeType: "dsh",
         link: { version: this.config.dshVersion },
       });
+      if (generation !== this.generation || connection !== this.connection) return;
       this.snapshot = snapshot;
       this.registered = true;
+      this.publisher = new CapabilityPublisher(this.buildCapabilities, (method, argument) => connection.invoke(method, argument),
+        () => generation === this.generation && connection === this.connection && this.registered && connection.state === HubConnectionState.Connected);
+      // Open the reporting gate before the server can dispatch an immediately finishing task.
+      // This lifecycle handshake is mandatory and independent of optional web credentials.
+      await this.publisher.refresh();
+      await this.reportWebAuthorization();
       // Never log snapshot.key (the node secret).
       this.log.info("connection", `registerNode ok: nodeId=${snapshot.nodeId} displayName=${snapshot.link?.displayName ?? ""} connectionId=${snapshot.connectionId}`);
       this.callbacks.onRegistered();
     } catch (error) {
-      this.registered = false;
-      this.log.error("connection", `registerNode failed: ${errorMessage(error)}`);
+      if (generation === this.generation && !this.publisher) this.registered = false;
+      this.log.error("connection", "registration/capability readiness failed");
     }
+  }
+
+  /** Event/manual-only directory refresh; never called by heartbeat. */
+  async refreshCapabilities(requestId?: string): Promise<void> {
+    const publisher = this.publisher;
+    if (!publisher) return;
+    try { await publisher.refresh(requestId); if (publisher === this.publisher) await this.reportWebAuthorization(); }
+    catch { this.log.error("capabilities", "capability refresh failed; no ready revision was claimed"); }
   }
 
   private startHeartbeat(): void {
@@ -189,10 +217,29 @@ export class HubConnectionManager {
     this.heartbeatTimer = setInterval(() => void this.heartbeat(), this.config.heartbeatIntervalMs);
   }
 
+  private webAuthorizationReported = false;
+
+  private async reportWebAuthorization(): Promise<void> {
+    this.webAuthorizationReported = false;
+    if (!this.connection) {
+      this.log.error("authorization", "web credential source is unavailable; authorization was not reported");
+      return;
+    }
+    try {
+      await reportWebAuthorization(this.connection, this.config.hubUrl, this.readWebToken);
+      this.webAuthorizationReported = true;
+      this.log.info("authorization", "web authorization reported privately");
+    } catch {
+      // Upstream errors can contain invocation arguments: never log the exception.
+      this.log.error("authorization", "web authorization report failed; HTTPS Hub and updated server are required");
+    }
+  }
+
   private async heartbeat(): Promise<void> {
     if (!this.isReady) return;
     try {
       this.snapshot = await this.connection!.invoke("heartbeat");
+
     } catch (error) {
       this.log.warn("connection", `heartbeat failed: ${errorMessage(error)}`);
     }
@@ -224,7 +271,7 @@ export class HubConnectionManager {
     }
     const connection = this.connection;
     this.connection = undefined;
-    this.registered = false;
+    this.registered = false; this.publisher = undefined; this.generation++;
     if (connection) {
       try {
         await connection.stop();

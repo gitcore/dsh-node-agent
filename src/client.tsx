@@ -1,18 +1,20 @@
 /**
- * Client half: registers the "集群" sidebar footer action and mounts the
+ * Client half: registers the "集群" global sidebar entry and mounts the
  * clusterService remote with hand-written strict codecs (the client gateway
  * rejects src-json descriptors, so every codec is {mode:'strict'} with a
  * passthrough schema).
  */
-import type { Context } from "@deepseek-ai/cordis";
-import type { ClientContext } from "@deepseek-ai/dsh-client-runtime/client";
+import type { Context as ClientContext } from "@deepseek-ai/cordis";
+import type {} from "@deepseek-ai/dsh-api-remotes/client";
+import type {} from "@deepseek-ai/dsh-client-ui-renderer/client";
 import type { InvocationDescriptor } from "@deepseek-ai/dsh-typert-protocol";
-// Sidebar slot declarations (sidebar.footer.action) — a real type import forces
+// Sidebar slot declarations (sidebar.panellist) — a real type import forces
 // the ambient SlotMap augmentation into the program.
-import type { SidebarFooterActionOwnerProps } from "@deepseek-ai/dsh-client-ui-sidebar/client";
+import type {} from "@deepseek-ai/dsh-client-ui-sidebar/client";
+import type {} from "@deepseek-ai/dsh-client-ui-layout/client";
 import type { ActiveTaskView, ClusterStatusView, MetricsView, RecentTaskView } from "./protocol.js";
 import type { LogEntry } from "./services/log-buffer.js";
-import { ClusterPanel, type ClusterPanelFace } from "./cluster-view.js";
+import { ClusterPage, type ClusterPanelFace } from "./cluster-view.js";
 
 declare module "@deepseek-ai/dsh-typert-protocol" {
   interface TypertRemoteNamespaceMap {
@@ -73,7 +75,7 @@ export const inject = ["remote", "slots"];
 const strict = (typeSymbol: string) => ({
   mode: "strict" as const,
   typeSymbol,
-  schema: { parse: (value: unknown) => value },
+  create: () => ({ parse: (value: unknown) => value }),
 });
 
 const param = (name: string) => ({
@@ -93,7 +95,7 @@ const direct = (method: string, parameters: InvocationDescriptor["parameters"] =
   result: strict(`${method}Result`),
 });
 
-const descriptors: InvocationDescriptor[] = [
+export const descriptors: InvocationDescriptor[] = [
   direct("getStatus"),
   direct("getActiveTasks"),
   direct("getRecentTasks"),
@@ -106,51 +108,17 @@ export function apply(ctx: ClientContext): void {
   const remote = ctx.get("remote") as ClientContext["remote"] | undefined;
   const slots = ctx.get("slots") as ClientContext["slots"] | undefined;
   if (!remote || !slots) {
-    // Browser env always provides them via the dsh-client-* base packages
-    // listed in package.dsh.client.inject; if not present this half is
-    // simply not applicable.
-    return;
+    throw new Error("DSH client remote/slots services are unavailable");
   }
 
-  // Mount the remote namespace (async; teardown waits for the disposer).
+  // Mount the namespace before publishing views that consume it.
   // $mount registers the "remote.clusterService" service key on the client.
-  ctx.effect(() => {
-    const mounting = remote.$mount({ package: "dsh-node-agent", descriptors });
-    return () => {
-      void mounting.then((dispose) => dispose());
-    };
-  });
+  ctx.effect(async () => remote.$mount({ package: "dsh-node-agent", descriptors }));
 
-  // Lazy resolver for the mounted child namespace, read at CALL time via
-  // ctx.get — per cordis-plugin-development SKILL.md L255, ctx.get() does
-  // NOT require an inject declaration. Property access (remote.clusterService)
-  // would instead hit the Typert ReflectProxy getter trap — the dotted key is
-  // intentionally absent from our inject set — and throw
-  // "cannot get property 'remote.clusterService' without inject".
-  // NOTE: We MUST NOT synchronously throw here.
-  // The `face` provider below (used in slots.inject) is evaluated by Cordis
-  // during the *synchronous React render phase*. Any throw here would crash
-  // the whole React tree (Sidebar and all), because the call site
-  // (tick() inside useEffect) has not yet had a chance to await/catch.
-  // Instead, we return a transparent proxy whose methods return Promises that
-  // reject with the readiness error. The tick() function's try/catch then
-  // handles this gracefully via setError(...) without crashing the UI.
+  // Views are registered only after this namespace is mounted.
   const cluster = (): ClientContext["remote"]["clusterService"] => {
-    const service = ctx.get("remote.clusterService") as
-      | ClientContext["remote"]["clusterService"]
-      | undefined;
-    if (!service) {
-      const notReady = new Error("集群服务尚未就绪（命名空间挂载中），请稍后重试");
-      // Return a faux service whose every method rejects.
-      return {
-        getStatus: async () => { throw notReady; },
-        getActiveTasks: async () => { throw notReady; },
-        getRecentTasks: async () => { throw notReady; },
-        getLogs: async (level?: string) => { throw notReady; },
-        getMetrics: async () => { throw notReady; },
-        connectToHub: async () => { throw notReady; },
-      } as ClientContext["remote"]["clusterService"];
-    }
+    const service = ctx.get("remote.clusterService") as ClientContext["remote"]["clusterService"] | undefined;
+    if (!service) throw new Error("集群服务尚未就绪");
     return service;
   };
 
@@ -166,14 +134,19 @@ export function apply(ctx: ClientContext): void {
     connectToHub: () => unwrap(cluster().connectToHub()),
   });
 
-  slots.inject("sidebar.footer.action", () =>
-    slots.register(
-      {
-        name: "sidebar.footer.action",
-        id: "sunset-cluster",
-        inject: face,
-      },
-      ClusterPanel,
-    ),
-  );
+  ctx.inject(["remote.clusterService"], (scope) => {
+    scope.slots.inject("main", () => scope.slots.register({
+      name: "main", key: "sunset-cluster", inject: face,
+    }, ClusterPage));
+    scope.slots.inject("sidebar.panellist", () => scope.slots.register({
+      name: "sidebar.panellist", id: "sunset-cluster", order: 10, label: "集群",
+    }, ClusterIcon));
+  });
+}
+
+function ClusterIcon({ size = 20 }: { size?: number }): React.JSX.Element {
+  return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+    <circle cx="12" cy="5" r="3"/><circle cx="5" cy="18" r="3"/><circle cx="19" cy="18" r="3"/>
+    <path d="M10.5 7.5 6.5 15.5M13.5 7.5 17.5 15.5M8 18h8"/>
+  </svg>;
 }

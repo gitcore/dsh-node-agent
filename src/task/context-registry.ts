@@ -4,6 +4,7 @@
  * they are process-local transport resources and have no Chat conversation
  * identity or persistence meaning.
  */
+import type { DshExecutionOptions } from "../protocol.js";
 import type { Logger } from "../services/log-buffer.js";
 
 export interface ContextRecord {
@@ -13,6 +14,7 @@ export interface ContextRecord {
   workspace?: string;
   /** Raw workspace hint as first provided; immutable after creation (conflict detection). */
   workspaceHint?: string;
+  execution?: DshExecutionOptions;
   /** The task currently using this context's transient runtime agent, if any. */
   activeTaskId: string | null;
   /** FIFO of submitted taskIds waiting for the active task to reach a terminal state. */
@@ -40,10 +42,11 @@ export class ContextRegistry {
   /**
    * Provision a brand-new A2A context record.
    */
-  create(contextId: string, workspace?: { resolved: string | undefined; hint: string | undefined }): ContextRecord {
+  create(contextId: string, workspace?: { resolved: string | undefined; hint: string | undefined }, execution?: DshExecutionOptions): ContextRecord {
     if (this.contexts.has(contextId)) throw new Error(`context ${contextId} already exists`);
     const record: ContextRecord = {
       contextId,
+      execution,
       activeTaskId: null,
       queuedTaskIds: [],
       ...(workspace?.resolved ? { workspace: workspace.resolved } : {}),
@@ -57,6 +60,7 @@ export class ContextRegistry {
   restore(
     contextId: string,
     workspace?: { resolved: string | undefined; hint: string | undefined },
+    execution?: DshExecutionOptions,
   ): ContextRecord {
     const normalizedContextId = contextId.trim();
     if (!normalizedContextId) throw new Error("contextId is required");
@@ -65,6 +69,7 @@ export class ContextRegistry {
     if (existing) return existing;
     const record: ContextRecord = {
       contextId: normalizedContextId,
+      execution,
       activeTaskId: null,
       queuedTaskIds: [],
       ...(workspace?.resolved ? { workspace: workspace.resolved } : {}),

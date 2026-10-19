@@ -6,8 +6,9 @@ export interface LinkInfo {
     content?: string | null;
 }
 export interface ClusterNodeRegistration {
+    protocolVersion: 3;
     nodeId: string;
-    nodeType: "dsh";
+    nodeType: string;
     link: LinkInfo;
 }
 export interface ClusterNodeSnapshot {
@@ -22,18 +23,40 @@ export interface ClusterNodeSnapshot {
 }
 /** Official A2A v1 `Message` model (from `@a2a-js/sdk`, wire-compatible with the hub's .NET A2A model). */
 export type A2AMessage = import("@a2a-js/sdk").Message;
-export interface DshA2APayload {
+export interface DshExecutionOptions {
+    agentPreset: string;
+    provider: string;
+    model: string;
+    reasoningEffort?: string;
+}
+/** Strict boundary: explicit selections must be complete; unknown fields never disappear silently. */
+export declare function readExecution(value: unknown): DshExecutionOptions;
+/** Destination-owned configuration; it never changes official A2A JSON. */
+export interface DshA2AConfiguration {
+    execution?: DshExecutionOptions;
     workspace?: string;
+}
+export declare const DSH_A2A_PAYLOAD_TYPES: {
+    readonly message: "dsh.a2a.message";
+    readonly task: "dsh.a2a.task";
+    readonly taskStatusUpdate: "dsh.a2a.task-status-update";
+    readonly taskArtifactUpdate: "dsh.a2a.task-artifact-update";
+};
+/** Common A2A fields with only this destination's optional configuration. */
+export interface A2AClusterLinkPayload {
+    dsh?: DshA2AConfiguration;
     /** Reserved DSH payload field. Never used as A2A/Chat context or runtime recovery state. */
     sessionId?: string;
     a2a: Record<string, unknown>;
 }
+/** Validate the wire wrapper before claiming a dispatch or creating execution state. */
+export declare function readDshA2APayload(value: unknown): A2AClusterLinkPayload;
 export interface ClusterLinkPayloadEnvelope {
     id: string;
     toNodeId: string;
     correlationId?: string | null;
     payloadType: string;
-    payload: DshA2APayload;
+    payload: A2AClusterLinkPayload;
     timestampUtc: string;
 }
 /** One relayed session event with its per-task monotonic forward seq. */
@@ -73,6 +96,9 @@ export interface PluginConfigFile {
 }
 /** Resolved plugin configuration (SUNSET_* env vars, see requirements-v3 §4). */
 export interface PluginConfig {
+    /** Private durable native-session mapping; never a wire field. */
+    contextBindingsFile: string;
+    profileScope?: string;
     hubUrl: string;
     /** Node key (Bearer token). Never log. */
     nodeToken: string;
