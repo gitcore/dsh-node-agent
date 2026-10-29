@@ -1,3 +1,5 @@
+import { isIP } from "node:net";
+
 /** Private credential report. Do not route through payloads, UI status, or log buffers. */
 export interface WebConnection {
   authenticatedUrl(baseUrl: string): string;
@@ -19,10 +21,9 @@ export function readWebLaunchToken(connection: WebConnection): string {
 
 export async function reportWebAuthorization(hub: AuthorizationHub, hubUrl: string, readToken: () => string): Promise<void> {
   const url = new URL(hubUrl);
-  // Docker Desktop's host alias is the local development Web App, not a LAN allowlist.
-  const localHost = ["localhost", "127.0.0.1", "[::1]", "host.docker.internal"].includes(url.hostname);
-  if (url.protocol !== "https:" && !(url.protocol === "http:" && localHost)) {
-    throw new Error("Web authorization requires an HTTPS Hub (HTTP is allowed only on loopback or host.docker.internal).");
+  const hostname = url.hostname.startsWith("[") ? url.hostname.slice(1, -1) : url.hostname;
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && isIP(hostname) !== 0)) {
+    throw new Error("Web authorization requires an HTTP or HTTPS Hub; domain names require HTTPS (HTTP is allowed only for IP addresses).");
   }
   await hub.invoke("reportWebAuthorization", readToken());
 }

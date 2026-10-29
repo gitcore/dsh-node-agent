@@ -41,7 +41,7 @@ dsh 集群节点插件：将 `dsh web` Host 接入 sunset `ClusterLinkHub`（Sig
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `SUNSET_HUB_URL` | `http://localhost:5080/cluster-link/hub` | ClusterLinkHub 地址 |
+| `SUNSET_HUB_URL` | `http://localhost:5080/cluster-link/hub` | ClusterLinkHub 地址；私密授权上报需显式配置 IP HTTP(S) 或域名 HTTPS |
 | `SUNSET_NODE_TOKEN` | -（必填） | 节点 Key（Bearer token）；**禁止日志化** |
 | `SUNSET_NODE_ID` | -（必填） | 管理端预配置的正整数节点 ID（字符串） |
 | `SUNSET_CONTEXT_BINDINGS_FILE` | 配置文件同目录，或 `$DSH_HOME/dsh-node-agent-contexts.json` | 私有原生会话绑定文件，必须位于持久卷；显式路径优先 |
@@ -60,7 +60,7 @@ dsh 集群节点插件：将 `dsh web` Host 接入 sunset `ClusterLinkHub`（Sig
 
 插件依赖 Host 的 `connection` 服务。在注册和重连成功后，用 `connection.authenticatedUrl()` 读取当前进程的 token，并通过同一 SignalR Hub 的专用 `reportWebAuthorization(token)` 方法私下上报；不会使用会广播的 `reportPayload`。失败仅记录通用错误，显式刷新或已知配置事件后重新上报；心跳不探测能力/授权，不把 token 放入日志或 UI。
 
-Web App 需同时更新。系统管理员在节点详情的「DSH 授权」区块保存 HTTPS 根地址（本机浏览器也可填 `http://localhost:3080/`、127.0.0.1 或 [::1]），点击按钮访问网站 `/dsh/{nodeId}/authorize`，网站校验权限后返回 302。`SUNSET_HUB_URL` 远程地址必须为 HTTPS；本机开发允许 localhost / 127.0.0.1 / [::1] / host.docker.internal 使用 HTTP。Docker 宿主别名仅用于可信本机开发，不要将其重映射至远程机器；普通局域网 IP 不在例外内。不要把 Web token 当作 `SUNSET_NODE_TOKEN`，两者用途不同。
+Web App 需同时更新。系统管理员在节点详情的「DSH 授权」区块保存 HTTPS 根地址（本机浏览器也可填 `http://localhost:3080/`、127.0.0.1 或 [::1]），点击按钮访问网站 `/dsh/{nodeId}/authorize`，网站校验权限后返回 302。插件的 `SUNSET_HUB_URL`（或配置文件 `hubUrl`）仅支持 HTTP/HTTPS：IPv4/IPv6 字面 IP 地址允许 HTTP，例如 `http://172.22.0.1:5080/cluster-link/hub`、`http://[::1]:5080/cluster-link/hub`；域名必须使用 HTTPS，包括 localhost 和 host.docker.internal。这是 Hub 私密上报的规则，不改变网站保存 DSH 浏览器访问地址的规则。不要把 Web token 当作 `SUNSET_NODE_TOKEN`，两者用途不同。
 
 ### 编译
 
@@ -81,7 +81,7 @@ npm run build                    # tsc 编译 Host + esbuild 构建 client bundl
    ```
    ⚠️ 插件自身 `node_modules` 里**不要**放指向宿主树的 `@deepseek-ai` 符号链接——npm install 会跟随它并修剪宿主树（本项目的 `scripts/sync-to-tree.sh` 已按此规避）。插件放进宿主树后，其 `@deepseek-ai/*` 天然从父级 `node_modules` 解析到宿主副本。
 
-启动：`dsh web --patch /opt/dsh-node-agent/cordis.yml`（**不要加 `--no-open`**，它会导致 commander 参数解析失败），`SUNSET_*` 经环境注入。生产 Hub 必须 HTTPS。
+启动：`dsh web --patch /opt/dsh-node-agent/cordis.yml`（**不要加 `--no-open`**，它会导致 commander 参数解析失败），`SUNSET_*` 经环境注入。Hub 域名必须使用 HTTPS，IP 地址允许 HTTP/HTTPS。
 
 ## 生产加载步骤（Step by step）
 
@@ -102,7 +102,7 @@ npm run build                    # tsc 编译 Host + esbuild 构建 client bundl
    ln -sfn /opt/dsh-node-agent <DSH_HOME>/profiles/web/node_modules/dsh-node-agent                            # client-modules（UI 半场）
    ```
    `<DSH_HOME>` 默认 `/data/dsh-home`；若是挂载卷，把第二条链接放进容器 entrypoint。
-5. **环境变量**：`SUNSET_HUB_URL`（生产 HTTPS 地址）、`SUNSET_NODE_ID`（管理端正整数）、`SUNSET_NODE_TOKEN`（节点 Key）、可选 `SUNSET_MAX_CONCURRENCY` 等。
+5. **环境变量**：`SUNSET_HUB_URL`（域名须 HTTPS，IP 允许 HTTP/HTTPS）、`SUNSET_NODE_ID`（管理端正整数）、`SUNSET_NODE_TOKEN`（节点 Key）、可选 `SUNSET_MAX_CONCURRENCY` 等。默认 Hub 仍为 `http://localhost:5080/cluster-link/hub`，为保留持久会话的原 Hub 作用域不自动改写；该默认值不满足新授权上报规则，需显式配置符合规则的地址。已有持久会话的 Hub 地址属于绑定身份，变更须按原有迁移要求处理。
 6. **启动**：`dsh web --patch /opt/dsh-node-agent/cordis.yml`（首次验证用 `--dump-config` 确认条目已合成）。
 7. **持久加载**（重启容器也生效）：把 `cordis.yml` 的内容（`- insert: [...]`）合并进 `$DSH_HOME/cordis.patch.yml`，再重启 dsh web。注意 `name: dsh-node-agent` 的解析锚点（第 4 步）必须同时就位。
 
