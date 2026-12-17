@@ -54,6 +54,10 @@ dsh 集群节点插件：将 `dsh web` Host 接入 sunset `ClusterLinkHub`（Sig
 | `SUNSET_WORKSPACE` | `process.cwd()` | 必须唯一解析到允许的真实已注册工作区的明确默认 |
 | `SUNSET_DSH_VERSION` | 实际已安装公开SDK版本 | 注册上报的 link.version，仅显示 |
 
+## 连接与自动重连
+
+插件启用后无需手动重连。首次连接失败按 `ReconnectPolicy` 的 [0, 1, 5, 15, 30] 秒基数加抖动退避（封顶 30 秒）持续重试；已建立连接断开时先由 SignalR `withAutomaticReconnect` 按同一序列重试，序列耗尽后自动建立新连接继续重试。重试期间状态保持 `reconnecting`，成功后重新注册、刷新能力目录和 Web 授权并恢复心跳。插件卸载会停止重试，缺少必需节点配置时明确保持离线；集群面板的“连接服务器”仍可立即触发一次重试。
+
 ## 构建
 
 ### DSH Web 按钮授权（0.1.3-alpha.2）

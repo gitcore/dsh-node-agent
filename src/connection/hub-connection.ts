@@ -123,21 +123,32 @@ export class HubConnectionManager {
     this.connection = connection;
 
     connection.onreconnecting((error) => {
+      if (connection !== this.connection) return;
       this.registered = false; this.publisher = undefined; this.generation++;
       this.setState("reconnecting");
       this.log.warn("connection", `reconnecting: ${error?.message ?? "unknown"}`);
     });
     connection.onreconnected(async () => {
+      if (connection !== this.connection) return;
       this.setState("connected");
       this.log.info("connection", "reconnected; re-registering");
       await this.register();
     });
     connection.onclose((error) => {
+      if (connection !== this.connection) return;
+      this.connection = undefined;
+      this.clearHeartbeat();
       this.publisher = undefined; this.generation++;
       this.registered = false;
       this.snapshot = undefined;
-      this.setState("disconnected");
-      this.log.warn("connection", `closed: ${error?.message ?? "clean"}`);
+      if (this.stopped) {
+        this.setState("disconnected");
+        return;
+      }
+      // SignalR ends its built-in reconnect schedule here. Start a fresh
+      // retry loop so the node comes back without a manual connect.
+      this.log.warn("connection", `closed: ${error?.message ?? "clean"}; retrying automatically`);
+      this.scheduleRetry();
     });
     connection.on("refreshCapabilities", (request: { requestId: string }) => void this.refreshCapabilities(request.requestId));
     connection.on("payloadDispatched", (payload: ClusterLinkPayloadEnvelope) => this.safe("onPayloadDispatched", () => this.callbacks.onPayloadDispatched(payload)));
@@ -154,19 +165,20 @@ export class HubConnectionManager {
       this.startHeartbeat();
     } catch (error) {
       // Automatic reconnect only covers drops after an established connection;
-      // a failed initial connect needs a manual retry loop.
-      this.log.warn("connection", `initial connect failed: ${errorMessage(error)}; retrying`);
+      // failed starts (initial or after a closed connection) use this loop.
+      if (this.connection === connection) this.connection = undefined;
+      this.log.warn("connection", `connect failed: ${errorMessage(error)}; retrying`);
       this.scheduleRetry();
     }
   }
 
   private scheduleRetry(): void {
     if (this.stopped || this.retryTimer) return;
+    this.setState("reconnecting");
     const delay = this.policy.nextDelay(this.retryAttempt++);
     this.retryTimer = setTimeout(() => {
       this.retryTimer = undefined;
-      this.setState("reconnecting");
-      void this.start();
+      void this.start().catch((error) => this.log.error("connection", `retry start threw: ${errorMessage(error)}`));
     }, delay);
   }
 
