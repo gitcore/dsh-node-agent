@@ -14,11 +14,12 @@ import { TaskRegistry } from "../lib/task/task-registry.js";
 import { EventBuffer } from "../lib/events/event-buffer.js";
 
 const log = { info() {}, warn() {}, error() {}, debug() {} };
+const target = () => [{ type: "dsh", key: "1" }];
 
 function envelope({ id = "cluster-dispatch-1", text = "hello", contextId, taskId, workspace, sessionId, execution } = {}) {
   return {
     id,
-    toNodeId: "1",
+    target: target(),
     correlationId: null,
     payloadType: "dsh.a2a.message",
     payload: {
@@ -143,7 +144,7 @@ function createHarness({ finishReason = "completed", replyText = "DSH reply", cr
   );
   intake = new TaskIntake(
     ctx,
-    { maxConcurrency, workspaceRoots: [], workspace: "/tmp", contextBindingsFile: join(root,"contexts.json") },
+    { nodeId: "1", maxConcurrency, workspaceRoots: [], workspace: "/tmp", contextBindingsFile: join(root,"contexts.json") },
     registry,
     contexts,
     { reportPayload: async (payload) => { reports.push(payload); return true; } },
@@ -253,7 +254,8 @@ test("namespaced DSH A2A input produces correlated status payloads and ignores r
   await waitFor(() => h.reports.some((item) => item.payloadType === "dsh.a2a.task-status-update" && item.payload.a2a.status?.state === "TASK_STATE_COMPLETED"));
 
   const completed = h.reports.find((item) => item.payload.a2a.status?.state === "TASK_STATE_COMPLETED");
-  assert.equal(completed.toNodeId, "server");
+  assert.deepEqual(completed.origin, target());
+  assert.equal("toNodeId" in completed, false);
   assert.equal(completed.correlationId, "cluster-dispatch-42");
   assert.notEqual(completed.id, completed.correlationId);
   assert.equal("sessionId" in completed.payload, false, "DSH does not assign meaning to the reserved sessionId");
@@ -274,6 +276,33 @@ test("bare A2A wire is rejected before claiming a dispatch or creating execution
   assert.equal(h.contexts.list().length, 0);
   assert.equal(h.reports.length, 0);
   assert.ok(h.logs.warn.some((message) => message.includes("invalid dsh.a2a.message payload")));
+});
+
+test("v4 target must start at this endpoint and reports preserve the full dispatch route as origin", async () => {
+  const h = createHarness();
+  const wrongNode = envelope({ id: "wrong-target" });
+  wrongNode.target = [{ type: "dsh", key: "9" }];
+  h.intake.onPayloadDispatched(wrongNode);
+  const malformed = envelope({ id: "malformed-target" });
+  malformed.target = [{ type: "dsh", key: "1", extra: true }];
+  h.intake.onPayloadDispatched(malformed);
+  assert.equal(h.reports.length, 0);
+  assert.equal(h.registry.activeCount(), 0);
+  assert.equal(h.contexts.list().length, 0);
+
+  const request = envelope({ id: "route-report" });
+  request.target = [{ type: "dsh", key: "1" }, { type: "hub", key: "nested" }];
+  h.intake.onPayloadDispatched(request);
+  await waitFor(() => h.reports.some((item) => item.correlationId === "route-report" && item.payload.a2a.status?.state === "TASK_STATE_COMPLETED"));
+  const report = h.reports.find((item) => item.correlationId === "route-report");
+  assert.deepEqual(report.origin, request.target);
+  assert.equal("target" in report, false);
+  assert.equal("toNodeId" in report, false);
+
+  const reportCount = h.reports.length;
+  h.intake.onPayloadDispatched(envelope({ id: "route-report", text: "hello" }));
+  assert.equal(h.reports.length, reportCount, "a changed target is a signature conflict, not an execution");
+  assert.ok(h.logs.error.some((message) => message.includes("correlation conflict rejected")));
 });
 
 test("exact duplicate outer dispatch executes once while active and replays the identical terminal return", async () => {
@@ -338,20 +367,21 @@ test("same outer correlation with changed payload, context, or workspace is reje
 
 test("outer dispatch ledger is bounded without evicting active work", () => {
   const registry = new TaskRegistry(20, 1000, 2);
-  assert.deepEqual(registry.claimDispatch("dispatch-a", "request-a"), { kind: "accepted" });
-  assert.deepEqual(registry.claimDispatch("dispatch-b", "request-b"), { kind: "accepted" });
-  assert.deepEqual(registry.claimDispatch("dispatch-c", "request-c"), { kind: "capacity-exhausted" });
+  const origin = target();
+  assert.deepEqual(registry.claimDispatch("dispatch-a", "request-a", origin), { kind: "accepted" });
+  assert.deepEqual(registry.claimDispatch("dispatch-b", "request-b", origin), { kind: "accepted" });
+  assert.deepEqual(registry.claimDispatch("dispatch-c", "request-c", origin), { kind: "capacity-exhausted" });
 
   registry.completeDispatch("dispatch-a", {
     id: "return-a",
-    toNodeId: "server",
     correlationId: "dispatch-a",
+    origin,
     payloadType: "dsh.a2a.task-status-update",
     payload: { a2a: { taskId: "task-a", contextId: "context-a", status: { state: "TASK_STATE_FAILED" } } },
     timestampUtc: "2026-09-01T00:00:00.000Z",
   });
-  assert.deepEqual(registry.claimDispatch("dispatch-c", "request-c"), { kind: "accepted" });
-  assert.deepEqual(registry.claimDispatch("dispatch-a", "request-a"), { kind: "capacity-exhausted" });
+  assert.deepEqual(registry.claimDispatch("dispatch-c", "request-c", origin), { kind: "accepted" });
+  assert.deepEqual(registry.claimDispatch("dispatch-a", "request-a", origin), { kind: "capacity-exhausted" });
 });
 
 test("max concurrency before context creation returns replayable terminal failure", async () => {
@@ -818,7 +848,7 @@ test("restart replays original question dispatch and accepted response without n
  const controller=new AbortController();const pending=h.intake.captureQuestion(working.contextId,{agent:h.handle.agent,signal:controller.signal,questions:[{id:"q",question:"Question?"}]});
  await waitFor(()=>h.reports.some(r=>r.payload.a2a.status.state==="TASK_STATE_INPUT_REQUIRED"));
  const q=h.reports.at(-1).payload.a2a.metadata.sunsetDelegation.interaction;
- const response={id:randomUUID(),payloadType:"dsh.a2a.message",payload:{dsh:{},a2a:{role:"ROLE_USER",messageId:randomUUID(),taskId:working.taskId,contextId:working.contextId,parts:[{data:{answers:{q:{values:[],text:"answer"}}}}],metadata:{sunsetDelegation:{version:1,interactionId:q.id,responseId:randomUUID()}}}}};
+ const response={id:randomUUID(),target:target(),payloadType:"dsh.a2a.message",payload:{dsh:{},a2a:{role:"ROLE_USER",messageId:randomUUID(),taskId:working.taskId,contextId:working.contextId,parts:[{data:{answers:{q:{values:[],text:"answer"}}}}],metadata:{sunsetDelegation:{version:1,interactionId:q.id,responseId:randomUUID()}}}}};
  h.intake.onPayloadDispatched(response);await pending;const before=h.reports.length;h.intake.onPayloadDispatched(response);await new Promise(r=>setTimeout(r,10));assert.equal(h.reports.length,before);assert.equal(h.registry.get(working.taskId).state,"input-required");
  const restored=createHarness({root:h.root,durable:h.durable});restored.intake.onPayloadDispatched(original);restored.intake.onPayloadDispatched(response);
  await waitFor(()=>restored.reports.length===2);for(const report of restored.reports){assert.equal(report.payload.a2a.taskId,working.taskId);assert.equal(report.payload.a2a.status.state,"TASK_STATE_FAILED");}

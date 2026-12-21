@@ -19,12 +19,13 @@ import { TaskIntake, type IntakeCounters } from "./task/task-intake.js";
 import { EventRelay } from "./events/event-relay.js";
 import { EventBuffer } from "./events/event-buffer.js";
 import { ClusterService } from "./services/cluster-service.js";
-import { readWebLaunchToken, type WebConnection } from "./connection/web-authorization.js";
+import { readWebLaunchToken } from "./connection/web-authorization.js";
+import type { WebEntryUrl } from "@deepseek-ai/dsh-host-webserver";
 
 export const name = "dsh-node-agent";
 
 /** Required catalog/execution services must be active before the first connection/report. */
-export const inject = ["agents", "sessions", "sessionPersistence", "connection", "agentPresets", "agentDefaultModel", "llm", "workspaceRegistry"];
+export const inject = ["agents", "sessions", "sessionPersistence", "webServer", "agentPresets", "agentDefaultModel", "llm", "workspaceRegistry"];
 
 export function apply(ctx: Context): void {
   const config = loadConfig();
@@ -55,9 +56,11 @@ export function apply(ctx: Context): void {
   };
 
   const readWebToken = () => {
-    const connection = ctx.get("connection") as WebConnection | undefined;
-    if (!connection) throw new Error("DSH web connection service is unavailable.");
-    return readWebLaunchToken(connection);
+    const webServer = ctx.get("webServer");
+    if (!webServer) throw new Error("DSH web server service is unavailable.");
+    const entries: WebEntryUrl[] = [];
+    ctx.emit(webServer, "webserver/entry-url", "http://127.0.0.1", entries);
+    return readWebLaunchToken(entries);
   };
   const hub = new HubConnectionManager(config, callbacks, log, readWebToken, new ReconnectPolicy(), () => buildDshCapabilities(ctx, config, readWebToken));
   const relay = new EventRelay(ctx, contexts, (runtimeAgentId) => intake?.contextIdForRuntimeAgent(runtimeAgentId), registry, eventBuffer, log);

@@ -1,4 +1,4 @@
-import type { ClusterLinkPayloadEnvelope, ClusterNodeSnapshot, PluginConfig } from "../protocol.js";
+import type { ClusterLinkPayloadEnvelope, ClusterLinkPayloadReport, ClusterNodeSnapshot, PluginConfig } from "../protocol.js";
 import { ReconnectPolicy } from "./reconnect-policy.js";
 import type { Logger } from "../services/log-buffer.js";
 import { type CapabilityDescriptor } from "../capabilities.js";
@@ -54,8 +54,8 @@ export declare class HubConnectionManager {
     private webAuthorizationReported;
     private reportWebAuthorization;
     private heartbeat;
-    /** Report one v2 payload; returns false when the hub is not ready (caller buffers). */
-    reportPayload(payload: ClusterLinkPayloadEnvelope): Promise<boolean>;
+    /** Report one node-to-Index upstream message; returns false when the hub is not ready (caller buffers). */
+    reportPayload(payload: ClusterLinkPayloadReport): Promise<boolean>;
     stop(): Promise<void>;
     private setState;
     private clearHeartbeat;

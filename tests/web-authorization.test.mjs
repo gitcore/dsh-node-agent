@@ -6,16 +6,24 @@ import { HubConnectionManager } from "../lib/connection/hub-connection.js";
 
 const token = "unit-test-launch-token-1234567890";
 
-test("reads the current process credential from the DSH service", () => {
-  const connection = { authenticatedUrl: base => `${base}/?token=${token}` };
-  assert.equal(readWebLaunchToken(connection), token);
+test("reads the launch credential from the collected web entries", () => {
+  const entries = [{ url: `http://localhost/?token=${token}` }];
+  assert.equal(readWebLaunchToken(entries), token);
 });
 
 test("missing, duplicate or malformed credentials fail without exposing the value", () => {
   for (const query of ["", "?token=short", `?token=${token}&token=${token}`, "?token=secret%2Finvalid"]) {
-    assert.throws(() => readWebLaunchToken({ authenticatedUrl: () => `http://localhost/${query}` }),
+    assert.throws(() => readWebLaunchToken([{ url: `http://localhost/${query}` }]),
       { message: "DSH did not provide a valid web launch credential." });
   }
+});
+
+test("selects a valid credential when other entry URLs carry none", () => {
+  assert.equal(readWebLaunchToken([
+    { url: "https://paper.example/" },
+    { url: "http://localhost/?token=short" },
+    { url: `http://localhost/?token=${token}` },
+  ]), token);
 });
 
 test("reports only through the private SignalR method and reads fresh credentials each time", async () => {
@@ -82,7 +90,7 @@ test("registration and reconnection report credentials privately; errors are red
       calls.push([method, ...args]);
       if (method === "reportWebAuthorization" && fail) throw new Error(token);
       if (method === "reportCapabilities") return { acceptedRevision: args[0].revision };
-      return { nodeId: "7", connectionId: "test-connection", link: {} };
+      return { nodeId: "7", endpointType: "dsh", nodeType: "dsh", connectionId: "test-connection", link: {} };
     }
   };
   manager.setState("connected");
@@ -113,10 +121,17 @@ test("mandatory readiness opens reporting before fast task completion and preced
     calls.push(method);
     if (method === "readyNode") {
       assert.equal(manager.registered, true);
-      assert.equal(await manager.reportPayload({ payloadType: "dsh.a2a.task-status-update" }), true);
+      assert.equal(await manager.reportPayload({
+        id: "report-fixture-1",
+        correlationId: "dispatch-fixture-1",
+        origin: [{ type: "dsh", key: "7" }],
+        payloadType: "dsh.a2a.task-status-update",
+        payload: { a2a: {} },
+        timestampUtc: new Date().toISOString(),
+      }), true);
     }
     if (method === "reportCapabilities") return { acceptedRevision: argument.revision };
-    return { nodeId: "7", connectionId: "new", link: {} };
+    return { nodeId: "7", endpointType: "dsh", nodeType: "dsh", connectionId: "new", link: {} };
   }};
   manager.setState("connected");
   await manager.register();
@@ -135,7 +150,7 @@ test("missing readiness support fails closed without heartbeat or web-auth fallb
     calls.push(method);
     if (method === "readyNode") throw new Error("Unknown method");
     if (method === "reportCapabilities") return { acceptedRevision: argument.revision };
-    return { nodeId: "7", connectionId: "new", link: {} };
+    return { nodeId: "7", endpointType: "dsh", nodeType: "dsh", connectionId: "new", link: {} };
   }};
   manager.setState("connected");
   await manager.register();

@@ -3,7 +3,7 @@
  * (dsh-a2a-context-session-mapping.md "Required registry shape"). A task
  * record never holds a session id; session identity belongs to the context.
  */
-import type { ClusterLinkPayloadEnvelope } from "../protocol.js";
+import type { ClusterLinkPayloadReport, EndpointRoute } from "../protocol.js";
 
 /** A2A v1 task states (spec §4.1.3 vocabulary used by the mapping doc). */
 export const TASK_STATES = ["submitted", "working", "completed", "failed", "canceled", "input-required", "rejected", "auth-required"] as const;
@@ -60,10 +60,12 @@ type DispatchLedgerState = "active" | "terminal";
 interface DispatchLedgerEntry {
   correlationId: string;
   requestSignature: string;
+  /** Full request target route; every return for this dispatch must carry the same Origin. */
+  origin: EndpointRoute;
   state: DispatchLedgerState;
   taskId?: string;
   contextId?: string;
-  terminalEnvelope?: ClusterLinkPayloadEnvelope;
+  terminalEnvelope?: ClusterLinkPayloadReport;
   createdAt: number;
   updatedAt: number;
 }
@@ -71,7 +73,7 @@ interface DispatchLedgerEntry {
 export type DispatchClaim =
   | { kind: "accepted" }
   | { kind: "duplicate-active"; taskId?: string; contextId?: string }
-  | { kind: "duplicate-terminal"; terminalEnvelope: ClusterLinkPayloadEnvelope }
+  | { kind: "duplicate-terminal"; terminalEnvelope: ClusterLinkPayloadReport }
   | { kind: "conflict" }
   | { kind: "capacity-exhausted" };
 
@@ -104,7 +106,8 @@ export class TaskRegistry {
    */
   dispatchState(correlationId:string): boolean { return this.dispatches.has(correlationId); }
 
-  claimDispatch(correlationId: string, requestSignature: string): DispatchClaim {
+  claimDispatch(correlationId: string, requestSignature: string, origin: EndpointRoute): DispatchClaim {
+    if (origin.length === 0) throw new Error(`dispatch ${correlationId} requires a non-empty endpoint route`);
     const existing = this.dispatches.get(correlationId);
     if (existing) {
       existing.updatedAt = Date.now();
@@ -129,11 +132,19 @@ export class TaskRegistry {
     this.dispatches.set(correlationId, {
       correlationId,
       requestSignature,
+      origin: structuredClone(origin),
       state: "active",
       createdAt: now,
       updatedAt: now,
     });
     return { kind: "accepted" };
+  }
+
+  /** Full target route of a claimed dispatch, reused as the report Origin. */
+  dispatchOrigin(correlationId: string): EndpointRoute {
+    const entry = this.dispatches.get(correlationId);
+    if (!entry) throw new Error(`dispatch ${correlationId} was not claimed`);
+    return structuredClone(entry.origin);
   }
 
   /** Attach generated A2A identity to an already claimed outer dispatch. */
@@ -153,11 +164,14 @@ export class TaskRegistry {
    * A later exact duplicate therefore retries the same task/context/session,
    * body, message ID, outer envelope ID, and timestamp.
    */
-  completeDispatch(correlationId: string, terminalEnvelope: ClusterLinkPayloadEnvelope): void {
+  completeDispatch(correlationId: string, terminalEnvelope: ClusterLinkPayloadReport): void {
     const entry = this.dispatches.get(correlationId);
     if (!entry) throw new Error(`dispatch ${correlationId} was not claimed`);
     if (terminalEnvelope.correlationId !== correlationId) {
       throw new Error(`terminal dispatch correlation ${terminalEnvelope.correlationId ?? "(missing)"} does not match ${correlationId}`);
+    }
+    if (JSON.stringify(entry.origin) !== JSON.stringify(terminalEnvelope.origin)) {
+      throw new Error(`terminal dispatch ${correlationId} origin does not match the request target`);
     }
     if (entry.state === "terminal") {
       if (JSON.stringify(entry.terminalEnvelope) !== JSON.stringify(terminalEnvelope)) {

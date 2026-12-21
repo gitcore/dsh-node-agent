@@ -41,7 +41,7 @@ async function fixture() {
       calls.push({ method, value: structuredClone(value) });
       if (method === 'reportCapabilities') return { acceptedRevision: value.revision };
       if (method === 'readyNode') { ready.resolve(); return {}; }
-      return { nodeId: '101', connectionId: 'fixture-connection', link: {} };
+      return { nodeId: '101', endpointType: 'dsh', nodeType: 'dsh', connectionId: 'fixture-connection', link: {} };
     } };
     this.setState('connected'); await this.register();
   };
@@ -49,9 +49,17 @@ async function fixture() {
     class FixtureService extends Service { constructor(ctx) { super(ctx, name); Object.assign(this, implementation); } }
     await ctx.plugin(FixtureService);
   }
+  class FixtureWebEntry {
+    static inject = ['webServer'];
+    constructor(ctx) {
+      ctx.on('webserver/entry-url', (baseUrl, entries) => {
+        entries.push({ label: 'dsh web', url: `${baseUrl}/?token=fixture-only-public-web-token-123456`, open: true });
+      });
+    }
+  }
   await service('agents', { create() { modelCalls++; throw Error('model-call-forbidden'); }, resume() { modelCalls++; throw Error('model-call-forbidden'); } });
   await service('sessions', { list: () => [] }); await service('sessionPersistence', {});
-  await service('connection', { authenticatedUrl: base => base + '/?token=fixture-only-public-web-token-123456' });
+  await service('webServer', {}); await ctx.plugin(FixtureWebEntry);
   await service('agentPresets', { async list() { return [{ id: 'fixture-preset', name: 'Fixture' }]; }, async resolve() { return { id: 'fixture-preset' }; } });
   await service('agentDefaultModel', { currentSelection: () => ({ provider: 'fixture-provider', model: 'fixture-model' }) });
   await service('llm', { listProviders: () => [{ id: 'fixture-provider', name: 'Fixture' }],
@@ -86,6 +94,11 @@ test('real Cordis delayed Service.init gates actual node hub start and first mat
     assert.equal(f.ctx.get('clusterService'), undefined);
     f.release.resolve(); await workspace; await plugin; await f.ready.promise; await turn();
     assert.equal(f.started, 1);
+    const registration = f.calls.find(x => x.method === 'registerNode').value;
+    assert.equal(registration.protocolVersion, 4);
+    assert.equal(registration.endpointType, 'dsh');
+    assert.equal(registration.nodeId, '101');
+    assert.equal(registration.nodeType, 'dsh');
     const report = f.calls.find(x => x.method === 'reportCapabilities').value;
     assert.equal(report.revision, 1); assert.equal(report.capabilities[0].state, 'ready');
     assert.equal(report.capabilities[0].catalog.defaultSelection.workspace, 'workspace-fixture');

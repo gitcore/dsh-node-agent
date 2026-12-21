@@ -5,7 +5,13 @@
  * error-isolated; the node key never touches logs.
  */
 import { HubConnection, HubConnectionBuilder, HubConnectionState, HttpTransportType, LogLevel } from "@microsoft/signalr";
-import type { ClusterLinkPayloadEnvelope, ClusterNodeSnapshot, PluginConfig } from "../protocol.js";
+import type {
+  ClusterLinkPayloadEnvelope,
+  ClusterLinkPayloadReport,
+  ClusterNodeSnapshot,
+  PluginConfig,
+} from "../protocol.js";
+import { DSH_ENDPOINT_TYPE } from "../protocol.js";
 import { ReconnectPolicy } from "./reconnect-policy.js";
 import type { Logger } from "../services/log-buffer.js";
 import { CapabilityPublisher, type CapabilityDescriptor } from "../capabilities.js";
@@ -193,7 +199,8 @@ export class HubConnectionManager {
     const generation = ++this.generation;
     try {
       const snapshot = await connection.invoke("registerNode", {
-        protocolVersion: 3,
+        protocolVersion: 4,
+        endpointType: DSH_ENDPOINT_TYPE,
         nodeId: this.config.nodeId,
         nodeType: "dsh",
         link: { version: this.config.dshVersion },
@@ -257,8 +264,8 @@ export class HubConnectionManager {
     }
   }
 
-  /** Report one v2 payload; returns false when the hub is not ready (caller buffers). */
-  async reportPayload(payload: ClusterLinkPayloadEnvelope): Promise<boolean> {
+  /** Report one node-to-Index upstream message; returns false when the hub is not ready (caller buffers). */
+  async reportPayload(payload: ClusterLinkPayloadReport): Promise<boolean> {
     if (!this.isReady) {
       this.metrics.reportsFailed++;
       return false;
@@ -269,7 +276,7 @@ export class HubConnectionManager {
       return true;
     } catch (error) {
       this.metrics.reportsFailed++;
-      this.log.warn("events", `reportPayload(${payload.correlationId ?? "?"}, ${payload.payloadType}) failed: ${errorMessage(error)}`, payload.correlationId ?? undefined);
+      this.log.warn("events", `reportPayload(${payload.correlationId}, ${payload.payloadType}) failed: ${errorMessage(error)}`, payload.correlationId);
       return false;
     }
   }

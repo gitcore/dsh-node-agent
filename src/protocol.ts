@@ -16,8 +16,51 @@ export interface LinkInfo {
   content?: string | null;
 }
 
+/** ClusterLink v4 endpoint types are immutable route roles; DSH registers this fixed role. */
+export const DSH_ENDPOINT_TYPE = "dsh";
+
+export interface EndpointHop {
+  type: string;
+  key: string;
+}
+
+/** Ordered hop-array address used on the wire. Text form is only for config/display. */
+export type EndpointRoute = EndpointHop[];
+
+const ENDPOINT_TYPE_PATTERN = /^[a-z][a-z0-9._-]{0,31}$/;
+const ENDPOINT_KEY_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+
+/** Validate a v4 EndpointRoute and return its canonical lower-case type spelling. */
+export function readEndpointRoute(value: unknown): EndpointRoute {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 8)
+    throw new Error("endpoint route must contain 1 to 8 hops");
+  return value.map((entry) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry))
+      throw new Error("endpoint route hop must be an object");
+    const hop = entry as Record<string, unknown>;
+    if (Object.keys(hop).length !== 2 || !Object.hasOwn(hop, "type") || !Object.hasOwn(hop, "key"))
+      throw new Error("endpoint route hop requires only type and key");
+    if (typeof hop.type !== "string" || typeof hop.key !== "string")
+      throw new Error("endpoint route hop fields must be strings");
+    const type = hop.type.trim().toLowerCase();
+    const key = hop.key.trim();
+    if (!ENDPOINT_TYPE_PATTERN.test(type) || !ENDPOINT_KEY_PATTERN.test(key))
+      throw new Error("invalid endpoint route hop");
+    return { type, key };
+  });
+}
+
+/** The request route must begin at this authenticated endpoint before task state is created. */
+export function readOwnEndpointRoute(value: unknown, endpointType: string, nodeId: string): EndpointRoute {
+  const route = readEndpointRoute(value);
+  if (route[0]!.type !== endpointType || route[0]!.key !== nodeId)
+    throw new Error("endpoint route does not start at this node");
+  return route;
+}
+
 export interface ClusterNodeRegistration {
-  protocolVersion: 3;
+  protocolVersion: 4;
+  endpointType: string;
   nodeId: string;
   nodeType: string;
   link: LinkInfo;
@@ -25,6 +68,7 @@ export interface ClusterNodeRegistration {
 
 export interface ClusterNodeSnapshot {
   nodeId: string;
+  endpointType: string;
   nodeType: string;
   link: LinkInfo;
   connectionId: string | null;
@@ -118,11 +162,26 @@ export function readDshA2APayload(value: unknown): A2AClusterLinkPayload {
 
 export interface ClusterLinkPayloadEnvelope {
   id: string;
-  toNodeId: string;
+  target: EndpointRoute;
   correlationId?: string | null;
   payloadType: string;
   payload: A2AClusterLinkPayload;
   timestampUtc: string;
+  deadlineUtc?: string | null;
+  write?: boolean;
+  cancelOf?: string | null;
+}
+
+/** Node-to-Index upstream message; the authenticated connection pins the source. */
+export interface ClusterLinkPayloadReport {
+  id: string;
+  correlationId: string;
+  origin: EndpointRoute;
+  payloadType: string;
+  payload: A2AClusterLinkPayload;
+  timestampUtc: string;
+  sequence?: number;
+  terminal?: boolean;
 }
 
 /** One relayed session event with its per-task monotonic forward seq. */

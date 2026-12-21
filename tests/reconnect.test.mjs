@@ -18,7 +18,7 @@ function fixtureConnection(events) {
     },
     async invoke(method, argument) {
       events.push(method);
-      if (method === "registerNode") return { nodeId: "7", connectionId: "connection-fixture", link: {} };
+      if (method === "registerNode") return { nodeId: "7", endpointType: "dsh", nodeType: "dsh", connectionId: "connection-fixture", link: {} };
       if (method === "reportCapabilities") return { acceptedRevision: argument.revision };
       return {};
     },

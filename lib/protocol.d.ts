@@ -5,14 +5,28 @@ export interface LinkInfo {
     version?: string | null;
     content?: string | null;
 }
+/** ClusterLink v4 endpoint types are immutable route roles; DSH registers this fixed role. */
+export declare const DSH_ENDPOINT_TYPE = "dsh";
+export interface EndpointHop {
+    type: string;
+    key: string;
+}
+/** Ordered hop-array address used on the wire. Text form is only for config/display. */
+export type EndpointRoute = EndpointHop[];
+/** Validate a v4 EndpointRoute and return its canonical lower-case type spelling. */
+export declare function readEndpointRoute(value: unknown): EndpointRoute;
+/** The request route must begin at this authenticated endpoint before task state is created. */
+export declare function readOwnEndpointRoute(value: unknown, endpointType: string, nodeId: string): EndpointRoute;
 export interface ClusterNodeRegistration {
-    protocolVersion: 3;
+    protocolVersion: 4;
+    endpointType: string;
     nodeId: string;
     nodeType: string;
     link: LinkInfo;
 }
 export interface ClusterNodeSnapshot {
     nodeId: string;
+    endpointType: string;
     nodeType: string;
     link: LinkInfo;
     connectionId: string | null;
@@ -53,11 +67,25 @@ export interface A2AClusterLinkPayload {
 export declare function readDshA2APayload(value: unknown): A2AClusterLinkPayload;
 export interface ClusterLinkPayloadEnvelope {
     id: string;
-    toNodeId: string;
+    target: EndpointRoute;
     correlationId?: string | null;
     payloadType: string;
     payload: A2AClusterLinkPayload;
     timestampUtc: string;
+    deadlineUtc?: string | null;
+    write?: boolean;
+    cancelOf?: string | null;
+}
+/** Node-to-Index upstream message; the authenticated connection pins the source. */
+export interface ClusterLinkPayloadReport {
+    id: string;
+    correlationId: string;
+    origin: EndpointRoute;
+    payloadType: string;
+    payload: A2AClusterLinkPayload;
+    timestampUtc: string;
+    sequence?: number;
+    terminal?: boolean;
 }
 /** One relayed session event with its per-task monotonic forward seq. */
 export interface RelayEvent {

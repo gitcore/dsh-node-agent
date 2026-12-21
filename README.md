@@ -1,5 +1,15 @@
 # dsh-node-agent
 
+## DSH 0.3.0-rc.4 compatibility
+
+当前源码面向公开 SDK `0.3.0-rc.4`，peerDependencies（包括 `@deepseek-ai/dsh-host-webserver`）均与该版本对齐。Host 半场现在要求 DSH 的 `webServer` 服务；Web 启动凭据通过触发 `webserver/entry-url` 事件、从同步收集到的入口 URL 中读取。DSH 0.3 已移除旧的 `connection.authenticatedUrl`，插件不能再依赖它。树莓派生产部署已于 2026-12-18 升级到此版本；Sunset 中的 `.dsh/clusterlink-v3-local` 是独立的 `0.2.2-rc.1` 参考部署副本，不随本次更新。
+
+## ClusterLink v4 capability and endpoint routing
+
+注册使用 `protocolVersion: 4`、固定路由身份 `endpointType: "dsh"`、显示类型 `nodeType: "dsh"`，并保留 `link.version`。Hub 派发的外层信封使用完整 `target` EndpointRoute 跳数组（不是 `toNodeId`）；节点在接受任务前校验目标首跳为 `dsh:{nodeId}`。
+
+所有 `reportPayload` 上行消息使用独立的 `ClusterLinkPayloadReport`：`correlationId` 引用原派发外层 `id`，`origin` 保存原派发完整目标路由，不含投递地址字段。任务终态和重复派发重放都复用原派发 `origin`；日志不记录节点 Key。能力报告仍按 `reportCapabilities → acceptedRevision → readyNode({capabilityRevision})` 握手，订阅 `dsh.a2a` v1 与 `dsh.web-authorization` v1。
+
 ## Blocking user questions (0.1.7-rc.1)
 
 The capability catalog explicitly advertises `agent.questions/v1`, with
@@ -34,7 +44,7 @@ Regression tests cover preset setup ordering, failed/missing presets, and curren
 dsh 集群节点插件：将 `dsh web` Host 接入 sunset `ClusterLinkHub`（SignalR），接收任务 → 创建或精确恢复 dsh agent 会话执行 → 事件/结果经 `reportPayload` 回流。附带 web-ui 侧栏"集群"面板。
 
 - 需求文档：`requirements-v3.md`
-- 协议契约：ClusterLinkHub（camelCase，方法名大小写敏感，见 requirements-v3 §3）
+- 协议契约：ClusterLink v4（camelCase，方法名大小写敏感，见 Sunset 文档 `docs/projects/cluster-link/dsh-cluster-link-api.md`）
 - Spike 验证记录：`spike/signalr-report.md`（真实 hub 实测通过）
 
 ## 配置（环境变量）
@@ -60,9 +70,9 @@ dsh 集群节点插件：将 `dsh web` Host 接入 sunset `ClusterLinkHub`（Sig
 
 ## 构建
 
-### DSH Web 按钮授权（0.1.3-alpha.2）
+### DSH Web 按钮授权（0.3.0-rc.4）
 
-插件依赖 Host 的 `connection` 服务。在注册和重连成功后，用 `connection.authenticatedUrl()` 读取当前进程的 token，并通过同一 SignalR Hub 的专用 `reportWebAuthorization(token)` 方法私下上报；不会使用会广播的 `reportPayload`。失败仅记录通用错误，显式刷新或已知配置事件后重新上报；心跳不探测能力/授权，不把 token 放入日志或 UI。
+插件依赖 Host 的 `webServer` 服务。在注册和重连成功后，触发 `webserver/entry-url` 事件并从同步收集到的入口 URL 中读取当前进程的 token，再通过同一 SignalR Hub 的专用 `reportWebAuthorization(token)` 方法私下上报；不会使用会广播的 `reportPayload`。DSH 0.3 起 `connection.authenticatedUrl()` 已被移除，不能再用旧方式读取凭据。失败仅记录通用错误，显式刷新或已知配置事件后重新上报；心跳不探测能力/授权，不把 token 放入日志或 UI。
 
 Web App 需同时更新。系统管理员在节点详情的「DSH 授权」区块保存 HTTPS 根地址（本机浏览器也可填 `http://localhost:3080/`、127.0.0.1 或 [::1]），点击按钮访问网站 `/dsh/{nodeId}/authorize`，网站校验权限后返回 302。插件的 `SUNSET_HUB_URL`（或配置文件 `hubUrl`）仅支持 HTTP/HTTPS：IPv4/IPv6 字面 IP 地址允许 HTTP，例如 `http://172.22.0.1:5080/cluster-link/hub`、`http://[::1]:5080/cluster-link/hub`；域名必须使用 HTTPS，包括 localhost 和 host.docker.internal。这是 Hub 私密上报的规则，不改变网站保存 DSH 浏览器访问地址的规则。不要把 Web token 当作 `SUNSET_NODE_TOKEN`，两者用途不同。
 
@@ -92,7 +102,7 @@ npm run build                    # tsc 编译 Host + esbuild 构建 client bundl
 > 注意：`--no-open` 是未知选项，会破坏 `dsh web` 的参数解析（报 `unknown option '--patch'`），不要使用。容器无显示环境下浏览器打开失败是静默的，无影响。
 
 1. **获取插件**：`git clone https://github.com/gitcore/dsh-node-agent /opt/dsh-node-agent`
-2. **dsh 版本锁定**：`npm i -g @deepseek-ai/dsh@0.1.7-rc.1`（与公开 SDK 版本一致）
+2. **dsh 版本锁定**：`npm i -g @deepseek-ai/dsh@0.3.0-rc.4`（与公开 SDK 版本一致）
 3. **构建**：
    ```bash
    cd /opt/dsh-node-agent
@@ -122,7 +132,7 @@ DSH（`dsh`）和 ChatGPT（`chatgpt`）共享官方 A2A JSON 与包装契约，
 
 - **`payloadDispatched` / `dsh.a2a.message`**：`payload.a2a` 是官方 A2A v1 `Message`，用官方 SDK `@a2a-js/sdk` 解析；工作区提示放在节点配置块的 `payload.dsh.workspace`，prompt 取全部 text parts 拼接：
   ```json
-  { "id": "delivery-01", "toNodeId": "1", "payloadType": "dsh.a2a.message",
+  { "id": "delivery-01", "target": [{ "type": "dsh", "key": "1" }], "payloadType": "dsh.a2a.message",
     "payload": { "dsh": { "workspace": "/path/to/dir" },
       "a2a": { "role": "ROLE_USER", "parts": [{ "text": "..." }],
                "messageId": "msg-01", "contextId": "ctx-01" } } }
@@ -149,7 +159,7 @@ DSH（`dsh`）和 ChatGPT（`chatgpt`）共享官方 A2A JSON 与包装契约，
 
 ### Outer dispatch 幂等边界
 
-- 节点在创建 task/context/runtime 之前，以 outer envelope `id` 保存持久 journal 预留并 claim 进程内有界账本项；请求签名覆盖 `toNodeId`、outer `correlationId`、`payloadType` 和 `payload.dsh/a2a`，不包含 reserved sessionId 或可变化的 envelope 时间戳。
+- 节点在创建 task/context/runtime 之前，以 outer envelope `id` 保存持久 journal 预留并 claim 进程内有界账本项；请求签名覆盖完整 `target` 路由、outer `correlationId`、`payloadType` 和 `payload.dsh/a2a`，不包含 reserved sessionId 或可变化的 envelope 时间戳。
 - 同一 `id` 的完全相同请求在原任务 active 时被忽略，不会重复创建 task/context/session 或再次调用 agent；原任务继续用该 `id` 回报。
 - 原任务 terminal 后，完全相同的请求重放账本保存的同一个完整终态 envelope，因此 taskId/contextId、正文或失败、messageId、return envelope id 与时间戳都不变。
 - 在 runtime 尚未建立时（例如达到并发上限或新建 handle 失败），节点通过官方 SDK 生成 terminal `failed`：保留 outer correlation，携带非空 opaque A2A taskId/contextId/messageId，并省略 reserved sessionId；已有请求/已生成 contextId 时复用，否则随机生成，绝不从 outer correlation 或 DSH session 派生。发送前同样先写入幂等账本。

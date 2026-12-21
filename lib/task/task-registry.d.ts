@@ -3,7 +3,7 @@
  * (dsh-a2a-context-session-mapping.md "Required registry shape"). A task
  * record never holds a session id; session identity belongs to the context.
  */
-import type { ClusterLinkPayloadEnvelope } from "../protocol.js";
+import type { ClusterLinkPayloadReport, EndpointRoute } from "../protocol.js";
 /** A2A v1 task states (spec §4.1.3 vocabulary used by the mapping doc). */
 export declare const TASK_STATES: readonly ["submitted", "working", "completed", "failed", "canceled", "input-required", "rejected", "auth-required"];
 export type TaskState = (typeof TASK_STATES)[number];
@@ -52,7 +52,7 @@ export type DispatchClaim = {
     contextId?: string;
 } | {
     kind: "duplicate-terminal";
-    terminalEnvelope: ClusterLinkPayloadEnvelope;
+    terminalEnvelope: ClusterLinkPayloadReport;
 } | {
     kind: "conflict";
 } | {
@@ -83,7 +83,9 @@ export declare class TaskRegistry {
      * is a protocol conflict and never executes.
      */
     dispatchState(correlationId: string): boolean;
-    claimDispatch(correlationId: string, requestSignature: string): DispatchClaim;
+    claimDispatch(correlationId: string, requestSignature: string, origin: EndpointRoute): DispatchClaim;
+    /** Full target route of a claimed dispatch, reused as the report Origin. */
+    dispatchOrigin(correlationId: string): EndpointRoute;
     /** Attach generated A2A identity to an already claimed outer dispatch. */
     bindDispatch(correlationId: string, taskId: string, contextId: string): void;
     /**
@@ -91,7 +93,7 @@ export declare class TaskRegistry {
      * A later exact duplicate therefore retries the same task/context/session,
      * body, message ID, outer envelope ID, and timestamp.
      */
-    completeDispatch(correlationId: string, terminalEnvelope: ClusterLinkPayloadEnvelope): void;
+    completeDispatch(correlationId: string, terminalEnvelope: ClusterLinkPayloadReport): void;
     /** Create a task record in the initial `submitted` state. */
     begin(taskId: string, contextId: string, source: TaskSource, correlationId: string): TaskRecord;
     get(taskId: string): TaskRecord | undefined;

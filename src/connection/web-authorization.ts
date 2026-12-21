@@ -1,22 +1,23 @@
 import { isIP } from "node:net";
 
 /** Private credential report. Do not route through payloads, UI status, or log buffers. */
-export interface WebConnection {
-  authenticatedUrl(baseUrl: string): string;
+export interface WebAuthorizationEntry {
+  readonly url: string;
 }
 
 export interface AuthorizationHub {
   invoke(method: string, ...args: unknown[]): Promise<unknown>;
 }
 
-export function readWebLaunchToken(connection: WebConnection): string {
-  const url = new URL(connection.authenticatedUrl("http://127.0.0.1"));
-  const tokens = url.searchParams.getAll("token");
-  const token = tokens[0];
-  if (tokens.length !== 1 || !token || !/^[A-Za-z0-9_-]{16,512}$/.test(token)) {
-    throw new Error("DSH did not provide a valid web launch credential.");
+export function readWebLaunchToken(entries: readonly WebAuthorizationEntry[]): string {
+  for (const entry of entries) {
+    let url: URL;
+    try { url = new URL(entry.url); } catch { continue; }
+    const tokens = url.searchParams.getAll("token");
+    const token = tokens[0];
+    if (tokens.length === 1 && token && /^[A-Za-z0-9_-]{16,512}$/.test(token)) return token;
   }
-  return token;
+  throw new Error("DSH did not provide a valid web launch credential.");
 }
 
 export async function reportWebAuthorization(hub: AuthorizationHub, hubUrl: string, readToken: () => string): Promise<void> {

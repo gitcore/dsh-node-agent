@@ -1,5 +1,5 @@
 /**
- * Task intake: accepts only v2 ClusterLink payload envelopes carrying DSH A2A messages,
+ * Task intake: accepts only v4 ClusterLink payload envelopes carrying DSH A2A messages,
  * normative A2A ID validation, context/task selection, and the serialized
  * run-to-completion driver.
  *
@@ -27,7 +27,20 @@ import type { AgentPresetRegistry } from "@deepseek-ai/dsh-agent-preset-registry
 import { SessionId, type Session, type SessionEvent } from "@deepseek-ai/dsh-session";
 import { createUserMessage, ReasoningEffortId, type LlmRuntime } from "@deepseek-ai/dsh-llm";
 import { installModelSelection, type AgentHandle, type ModelSelection } from "@deepseek-ai/dsh-agent";
-import { DSH_A2A_PAYLOAD_TYPES, readDshA2APayload, readExecution, type A2AClusterLinkPayload, type DshExecutionOptions, type A2AMessage, type ClusterLinkPayloadEnvelope, type PluginConfig } from "../protocol.js";
+import {
+  DSH_A2A_PAYLOAD_TYPES,
+  DSH_ENDPOINT_TYPE,
+  readDshA2APayload,
+  readExecution,
+  readOwnEndpointRoute,
+  type A2AClusterLinkPayload,
+  type ClusterLinkPayloadEnvelope,
+  type ClusterLinkPayloadReport,
+  type DshExecutionOptions,
+  type A2AMessage,
+  type EndpointRoute,
+  type PluginConfig,
+} from "../protocol.js";
 import { errorMessage, type HubConnectionManager } from "../connection/hub-connection.js";
 import { ContextRegistry } from "./context-registry.js";
 import { isTerminalState, type TaskSource, type TaskState, type TaskRegistry } from "./task-registry.js";
@@ -53,7 +66,7 @@ function contextIdOf(value: unknown): string | undefined {
 }
 
 /** Stable semantic request encoding; timestamp/id are deliberately excluded. */
-function canonicalRequestSignature(envelope: ClusterLinkPayloadEnvelope): string {
+function canonicalRequestSignature(envelope: ClusterLinkPayloadEnvelope, origin: EndpointRoute): string {
   const normalize = (value: unknown): unknown => {
     if (Array.isArray(value)) return value.map(normalize);
     if (value && typeof value === "object") {
@@ -67,7 +80,7 @@ function canonicalRequestSignature(envelope: ClusterLinkPayloadEnvelope): string
     return value;
   };
   return JSON.stringify(normalize({
-    toNodeId: envelope.toNodeId,
+    target: origin,
     correlationId: envelope.correlationId ?? null,
     payloadType: envelope.payloadType,
     // sessionId is intentionally excluded. It is a reserved DSH extension
@@ -78,6 +91,18 @@ function canonicalRequestSignature(envelope: ClusterLinkPayloadEnvelope): string
       a2a: envelope.payload.a2a,
     },
   }));
+}
+
+/** Upstream v4 report for a DSH A2A status event; Origin mirrors the dispatch target. */
+function statusReport(correlationId: string, origin: EndpointRoute, a2a: Record<string, unknown>): ClusterLinkPayloadReport {
+  return {
+    id: randomUUID(),
+    correlationId,
+    origin: structuredClone(origin),
+    payloadType: DSH_A2A_PAYLOAD_TYPES.taskStatusUpdate,
+    payload: { a2a: structuredClone(a2a) },
+    timestampUtc: new Date().toISOString(),
+  };
 }
 
 /** Official A2A TaskStatusUpdateEvent wire JSON built through the official SDK serializer. */
@@ -141,12 +166,19 @@ export class TaskIntake {
       this.log.warn("intake", "invalid dsh.a2a.message payload");
       return;
     }
+    let origin: EndpointRoute;
+    try {
+      origin = readOwnEndpointRoute(envelope.target, DSH_ENDPOINT_TYPE, this.config.nodeId);
+    } catch (error) {
+      this.log.error("intake", `invalid endpoint target (dispatchId=${correlationId}): ${errorMessage(error)}`);
+      return;
+    }
     let message: A2AMessage;
     let payload: A2AClusterLinkPayload;
     try {
       payload = readDshA2APayload(envelope.payload);
       if ((payload.a2a as Record<string, unknown>).metadata) {
-        void this.respondToQuestion(envelope, payload).catch(error => this.rejectQuestionResponse(envelope, payload, error));
+        void this.respondToQuestion(envelope, origin, payload).catch(error => this.rejectQuestionResponse(envelope, origin, payload, error));
         return;
       }
       message = Message.fromJSON(payload.a2a as never);
@@ -165,14 +197,15 @@ export class TaskIntake {
     this.log.info("intake", `dispatch ${envelope.id} contextId=${JSON.stringify(contextIdOf(message.contextId))} workspaceHint=${JSON.stringify(payload.dsh?.workspace ?? null)}`);
 
     let durable: ReturnType<QuestionJournal["reserve"]>;
-    try { durable=this.questions.reserve(correlationId,canonicalRequestSignature(envelope)); }
+    const signature = canonicalRequestSignature(envelope, origin);
+    try { durable=this.questions.reserve(correlationId,signature); }
     catch(error) { this.log.error("intake", `outer dispatch correlation conflict rejected: ${correlationId}: ${errorMessage(error)}`, correlationId); return; }
     if(durable.duplicate && !this.registry.dispatchState(correlationId)) {
-      if(durable.event) void this.hub.reportPayload({id:randomUUID(),toNodeId:"server",correlationId,payloadType:DSH_A2A_PAYLOAD_TYPES.taskStatusUpdate,payload:{a2a:durable.event},timestampUtc:new Date().toISOString()}).catch(error=>this.log.error("intake",`durable replay failed: ${errorMessage(error)}`));
+      if(durable.event) void this.hub.reportPayload(statusReport(correlationId, origin, durable.event)).catch(error=>this.log.error("intake",`durable replay failed: ${errorMessage(error)}`));
       else this.log.error("intake","Previous dispatch admission was interrupted; refusing to execute it again",correlationId);
       return;
     }
-    const claim = this.registry.claimDispatch(correlationId, canonicalRequestSignature(envelope));
+    const claim = this.registry.claimDispatch(correlationId, signature, origin);
     if (claim.kind === "duplicate-active") {
       this.log.info("intake", `duplicate active outer dispatch ${correlationId} ignored; original task remains authoritative`, claim.taskId ?? correlationId);
       return;
@@ -560,19 +593,14 @@ export class TaskIntake {
     const record = this.registry.get(taskId);
     if (!record) return;
     const context = this.contexts.get(record.contextId);
-    const envelope: ClusterLinkPayloadEnvelope = {
-      id: randomUUID(),
-      toNodeId: "server",
-      correlationId: record.correlationId,
-      payloadType: DSH_A2A_PAYLOAD_TYPES.taskStatusUpdate,
-      payload: {
-        a2a: this.questions.event(taskId, statusUpdateEventJson(taskId, record.contextId, state, messageText), state === "input-required", isTerminalState(state)),
-      },
-      timestampUtc: new Date().toISOString(),
-    };
+    const report = statusReport(
+      record.correlationId,
+      this.registry.dispatchOrigin(record.correlationId),
+      this.questions.event(taskId, statusUpdateEventJson(taskId, record.contextId, state, messageText), state === "input-required", isTerminalState(state)),
+    );
     if (isTerminalState(state)) { const wait = this.continuationWaits.get(taskId); if (wait) clearTimeout(wait.timer); this.continuationWaits.delete(taskId); }
-    if (isTerminalState(state)) this.registry.completeDispatch(record.correlationId, envelope);
-    await this.hub.reportPayload(envelope);
+    if (isTerminalState(state)) this.registry.completeDispatch(record.correlationId, report);
+    await this.hub.reportPayload(report);
   }
 
   private acquireSessionHandle(contextId: string, cwd: string): Promise<AgentHandle> {
@@ -639,7 +667,7 @@ export class TaskIntake {
     if (preset.broken || preset.id !== binding.preset) throw new Error("context-binding-preset-unavailable");
     const selection = binding.selection;
     const setup = async (agentCtx: Context) => {
-      installModelSelection(agentCtx, { current: selection, assembled: void 0 });
+      installModelSelection(agentCtx);
       await presets.mount(agentCtx, binding!.preset);
       agentCtx.on("session/event", (session: Session, event: SessionEvent) => {
         if (this.contextByRuntimeAgentId.get(session.id) !== contextId || event.type !== "step/start") return;
@@ -725,18 +753,13 @@ export class TaskIntake {
     // Rejection-only IDs make a standards-shaped A2A failure event but are
     // never registered as a task or context and cannot execute any work.
     const reportTaskId = taskId === "unknown" || taskId === "(unresolved)" ? randomUUID() : taskId;
-    const envelope: ClusterLinkPayloadEnvelope = {
-      id: randomUUID(),
-      toNodeId: "server",
+    const report = statusReport(
       correlationId,
-      payloadType: DSH_A2A_PAYLOAD_TYPES.taskStatusUpdate,
-      payload: {
-        a2a: this.questions.rejection(reportTaskId, reportContextId, correlationId, (task, context) => statusUpdateEventJson(task, context, "failed", event.message)),
-      },
-      timestampUtc: new Date().toISOString(),
-    };
-    this.registry.completeDispatch(correlationId, envelope);
-    return this.hub.reportPayload(envelope);
+      this.registry.dispatchOrigin(correlationId),
+      this.questions.rejection(reportTaskId, reportContextId, correlationId, (task, context) => statusUpdateEventJson(task, context, "failed", event.message)),
+    );
+    this.registry.completeDispatch(correlationId, report);
+    return this.hub.reportPayload(report);
   }
 
   /** Dispose idle conversation handles beyond the cap, oldest first. */
@@ -791,7 +814,7 @@ export class TaskIntake {
     } finally { native.signal.removeEventListener("abort", abort); if (this.pendingQuestions.get(taskId)?.handle === handle) this.pendingQuestions.delete(taskId); }
   }
 
-  private async respondToQuestion(envelope: ClusterLinkPayloadEnvelope, payload: A2AClusterLinkPayload): Promise<void> {
+  private async respondToQuestion(envelope: ClusterLinkPayloadEnvelope, origin: EndpointRoute, payload: A2AClusterLinkPayload): Promise<void> {
     const message = payload.a2a as Record<string, unknown>; const response = readResponse(message);
     const taskId = message.taskId as string;
     const saved = this.questions.get(taskId);
@@ -799,7 +822,7 @@ export class TaskIntake {
     const prior = saved.responses[response.responseId];
     if (prior) {
       if (JSON.stringify(prior) !== JSON.stringify(response)) throw new Error("question-response-id-conflict");
-      if (saved.terminal && saved.lastEvent) await this.hub.reportPayload({id:randomUUID(),toNodeId:"server",correlationId:saved.correlationId,payloadType:DSH_A2A_PAYLOAD_TYPES.taskStatusUpdate,payload:{a2a:structuredClone(saved.lastEvent)},timestampUtc:new Date().toISOString()});
+      if (saved.terminal && saved.lastEvent) await this.hub.reportPayload(statusReport(saved.correlationId, origin, saved.lastEvent));
       return; // The original Promise was already resolved; duplicate delivery cannot cancel it.
     }
     const live = this.pendingQuestions.get(taskId); const record = this.registry.get(taskId);
@@ -820,7 +843,7 @@ export class TaskIntake {
     clearTimeout(wait.timer); this.continuationWaits.delete(taskId);
     this.registry.transition(taskId, "working"); await this.emitStatus(taskId, "working");
   }
-  private async rejectQuestionResponse(envelope: ClusterLinkPayloadEnvelope, payload: A2AClusterLinkPayload, error: unknown): Promise<void> {
+  private async rejectQuestionResponse(envelope: ClusterLinkPayloadEnvelope, origin: EndpointRoute, payload: A2AClusterLinkPayload, error: unknown): Promise<void> {
     this.log.error("intake", `question response rejected: ${errorMessage(error)}`);
     try {
       const message = payload.a2a as Record<string, unknown>; const response = readResponse(message);
@@ -828,7 +851,7 @@ export class TaskIntake {
       if (entry.contextId !== message.contextId) return;
       if (entry.terminal) {
         if (entry.lastEvent && (entry.interaction?.id === response.interactionId || entry.responses[response.responseId] && JSON.stringify(entry.responses[response.responseId]) === JSON.stringify(response)))
-          await this.hub.reportPayload({id:randomUUID(),toNodeId:"server",correlationId:entry.correlationId,payloadType:DSH_A2A_PAYLOAD_TYPES.taskStatusUpdate,payload:{a2a:structuredClone(entry.lastEvent)},timestampUtc:new Date().toISOString()});
+          await this.hub.reportPayload(statusReport(entry.correlationId, origin, entry.lastEvent));
         return;
       }
       if (entry.interaction?.id !== response.interactionId) return;
