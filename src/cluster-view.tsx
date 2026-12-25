@@ -130,7 +130,6 @@ export function ClusterPage({ getStatus, getActiveTasks, getRecentTasks, getLogs
         background: C.panel,
         borderLeft: `1px solid ${C.border}`,
         color: C.text,
-        zIndex: 1000,
         display: "flex",
         flexDirection: "column",
         fontFamily: "var(--dsw-font-sans, system-ui)",
