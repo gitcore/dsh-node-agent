@@ -78,3 +78,39 @@ test("auto reconnect keeps retrying after SignalR exhausts its reconnect schedul
     HubConnectionBuilder.prototype.build = originalBuild;
   }
 });
+
+test("automatic reconnect resets the displayed connected duration", async () => {
+  const originalBuild = HubConnectionBuilder.prototype.build;
+  const events = [];
+  const states = [];
+  let registrations = 0;
+  HubConnectionBuilder.prototype.build = function () {
+    return fixtureConnection(events);
+  };
+  const manager = new HubConnectionManager(
+    { hubUrl: "http://127.0.0.1:5080/cluster-link/hub", nodeId: "7", nodeToken: "fixture-node-key",
+      dshVersion: "0.3.0-rc.4", heartbeatIntervalMs: 60_000 },
+    { onStateChange(state) { states.push(state); }, onRegistered() { registrations++; }, onPayloadDispatched() {} },
+    { info() {}, warn() {}, error() {} },
+    () => "fixture-web-token-1234567890",
+    new ReconnectPolicy([0]),
+    async () => [],
+  );
+  try {
+    await manager.start();
+    assert.equal(registrations, 1);
+    assert.equal(manager.state, "connected");
+    manager.connectedAt = Date.now() - 3_600_000;
+
+    const connection = manager.connection;
+    connection.state = HubConnectionState.Connected;
+    await connection.reconnectedHandler();
+
+    assert.equal(registrations, 2);
+    assert.equal(manager.state, "connected");
+    assert.ok(manager.connectedForMs < 2_000, `expected a fresh connected interval, got ${manager.connectedForMs}ms`);
+  } finally {
+    await manager.stop();
+    HubConnectionBuilder.prototype.build = originalBuild;
+  }
+});
